@@ -1,4 +1,10 @@
+export interface NoteRef {
+  folder: string;
+  id: string;
+}
+
 export interface NoteMetadata {
+  folder: string;
   id: string;
   title: string;
   preview: string;
@@ -6,6 +12,7 @@ export interface NoteMetadata {
 }
 
 export interface Note {
+  folder: string;
   id: string;
   title: string;
   content: string;

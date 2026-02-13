@@ -6,7 +6,7 @@ import {
   useCallback,
   type ReactNode,
 } from "react";
-import { getSettings, updateSettings } from "../services/notes";
+import { getSettings, updateSettings, getNotesFolders } from "../services/notes";
 import type {
   ThemeSettings,
   EditorFontSettings,
@@ -125,7 +125,9 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   // Function to load settings from backend
   const loadSettingsFromBackend = useCallback(async () => {
     try {
-      const settings = await getSettings();
+      const folders = await getNotesFolders();
+      if (folders.length === 0) return;
+      const settings = await getSettings(folders[0]);
       if (settings.theme) {
         const mode = settings.theme.mode as ThemeMode;
         if (mode === "light" || mode === "dark" || mode === "system") {
@@ -196,11 +198,13 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   // Save theme mode to backend
   const saveThemeSettings = useCallback(async (newMode: ThemeMode) => {
     try {
-      const settings = await getSettings();
+      const folders = await getNotesFolders();
+      if (folders.length === 0) return;
+      const settings = await getSettings(folders[0]);
       const themeSettings: ThemeSettings = {
         mode: newMode,
       };
-      await updateSettings({
+      await updateSettings(folders[0], {
         ...settings,
         theme: themeSettings,
       });
@@ -238,8 +242,10 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   const saveFontSettings = useCallback(
     async (newFontSettings: Required<EditorFontSettings>) => {
       try {
-        const settings = await getSettings();
-        await updateSettings({
+        const folders = await getNotesFolders();
+        if (folders.length === 0) return;
+        const settings = await getSettings(folders[0]);
+        await updateSettings(folders[0], {
           ...settings,
           editorFont: newFontSettings,
         });

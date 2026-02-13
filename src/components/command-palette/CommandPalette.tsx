@@ -9,7 +9,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { useNotes } from "../../context/NotesContext";
+import { useNotesData, useNotesActions } from "../../context/NotesContext";
 import { useTheme } from "../../context/ThemeContext";
 import { useGit } from "../../context/GitContext";
 import * as notesService from "../../services/notes";
@@ -26,7 +26,6 @@ import {
   AlertDialogTitle,
 } from "../ui";
 import { cleanTitle } from "../../lib/utils";
-import { duplicateNote } from "../../services/notes";
 import {
   CopyIcon,
   SettingsIcon,
@@ -39,6 +38,7 @@ import {
   ClaudeIcon,
   ZenIcon,
   MarkdownIcon,
+  MaximizeIcon,
 } from "../icons";
 import { mod, shift } from "../../lib/platform";
 
@@ -67,35 +67,37 @@ export function CommandPalette({
   focusMode,
   onToggleFocusMode,
 }: CommandPaletteProps) {
+  const { allNotes, currentNote, folders } = useNotesData();
   const {
-    notes,
     selectNote,
     createNote,
     deleteNote,
-    currentNote,
+    duplicateNote,
     refreshNotes,
     pinNote,
     unpinNote,
-  } = useNotes();
+  } = useNotesActions();
   const { theme, setTheme } = useTheme();
   const { status, gitAvailable, commit, push } = useGit();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [noteToDelete, setNoteToDelete] = useState<string | null>(null);
+  const [noteToDelete, setNoteToDelete] = useState<{ folder: string; id: string } | null>(null);
   const [localSearchResults, setLocalSearchResults] = useState<
-    { id: string; title: string; preview: string; modified: number }[]
+    { folder: string; id: string; title: string; preview: string; modified: number }[]
   >([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
+  const showMultipleFolders = folders.length > 1;
+
   // Load settings when palette opens or current note changes
   useEffect(() => {
-    if (open) {
-      notesService.getSettings().then(setSettings);
+    if (open && currentNote?.folder) {
+      notesService.getSettings(currentNote.folder).then(setSettings);
     }
-  }, [open, currentNote?.id]);
+  }, [open, currentNote?.folder, currentNote?.id]);
 
   // Memoize commands array
   const commands = useMemo<Command[]>(() => {
@@ -125,9 +127,9 @@ export function CommandPalette({
           action: async () => {
             try {
               if (isPinned) {
-                await unpinNote(currentNote.id);
+                await unpinNote(currentNote.folder, currentNote.id);
               } else {
-                await pinNote(currentNote.id);
+                await pinNote(currentNote.folder, currentNote.id);
               }
               onClose();
             } catch (error) {
@@ -151,9 +153,7 @@ export function CommandPalette({
           icon: <CopyIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
           action: async () => {
             try {
-              const newNote = await duplicateNote(currentNote.id);
-              await refreshNotes();
-              selectNote(newNote.id);
+              await duplicateNote(currentNote.folder, currentNote.id);
               onClose();
             } catch (error) {
               console.error("Failed to duplicate note:", error);
@@ -165,7 +165,7 @@ export function CommandPalette({
           label: "Delete Current Note",
           icon: <TrashIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
           action: () => {
-            setNoteToDelete(currentNote.id);
+            setNoteToDelete({ folder: currentNote.folder, id: currentNote.id });
             setDeleteDialogOpen(true);
           },
         },
@@ -190,16 +190,15 @@ export function CommandPalette({
           icon: <CopyIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
           action: async () => {
             try {
-              // Remove markdown formatting for plain text
               const plainText = currentNote.content
-                .replace(/^#{1,6}\s+/gm, "") // Remove headers
-                .replace(/\*\*(.+?)\*\*/g, "$1") // Remove bold
-                .replace(/\*(.+?)\*/g, "$1") // Remove italic
-                .replace(/\[(.+?)\]\(.+?\)/g, "$1") // Remove links, keep text
-                .replace(/`(.+?)`/g, "$1") // Remove inline code
-                .replace(/^[-*+]\s+/gm, "") // Remove list markers
-                .replace(/^\d+\.\s+/gm, "") // Remove numbered list markers
-                .replace(/^>\s+/gm, ""); // Remove blockquotes
+                .replace(/^#{1,6}\s+/gm, "")
+                .replace(/\*\*(.+?)\*\*/g, "$1")
+                .replace(/\*(.+?)\*/g, "$1")
+                .replace(/\[(.+?)\]\(.+?\)/g, "$1")
+                .replace(/`(.+?)`/g, "$1")
+                .replace(/^[-*+]\s+/gm, "")
+                .replace(/^\d+\.\s+/gm, "")
+                .replace(/^>\s+/gm, "");
               await invoke("copy_to_clipboard", { text: plainText });
               toast.success("Copied as plain text");
               onClose();
@@ -329,6 +328,7 @@ export function CommandPalette({
     onClose,
     onOpenSettings,
     onOpenAiModal,
+    onToggleFocusMode,
     setTheme,
     theme,
     gitAvailable,
@@ -342,6 +342,7 @@ export function CommandPalette({
     unpinNote,
     focusMode,
     onToggleFocusMode,
+    duplicateNote,
   ]);
 
   // Debounced search using Tantivy (local state, doesn't affect sidebar)
@@ -354,18 +355,9 @@ export function CommandPalette({
       return;
     }
 
-    // Debounce search calls
     const timer = setTimeout(async () => {
       try {
-        const results = await invoke<
-          {
-            id: string;
-            title: string;
-            preview: string;
-            modified: number;
-            score: number;
-          }[]
-        >("search_notes", { query: trimmed });
+        const results = await notesService.searchNotes(trimmed);
         setLocalSearchResults(results);
       } catch (err) {
         console.error("Search failed:", err);
@@ -384,9 +376,9 @@ export function CommandPalette({
 
   // Use search results when searching, otherwise show all notes
   const filteredNotes = useMemo(() => {
-    if (!query.trim()) return notes;
+    if (!query.trim()) return allNotes;
     return localSearchResults;
-  }, [query, notes, localSearchResults]);
+  }, [query, allNotes, localSearchResults]);
 
   // Memoize filtered commands
   const filteredCommands = useMemo(() => {
@@ -410,16 +402,17 @@ export function CommandPalette({
       })),
       ...filteredNotes.slice(0, 10).map((note) => ({
         type: "note" as const,
-        id: note.id,
+        id: `${note.folder}::${note.id}`,
         label: cleanTitle(note.title),
         preview: note.preview,
+        folderLabel: showMultipleFolders ? note.folder.split('/').pop() : undefined,
         action: () => {
-          selectNote(note.id);
+          selectNote(note.folder, note.id);
           onClose();
         },
       })),
     ],
-    [filteredNotes, filteredCommands, selectNote, onClose],
+    [filteredNotes, filteredCommands, selectNote, onClose, showMultipleFolders],
   );
 
   // Reset state when opened
@@ -449,7 +442,7 @@ export function CommandPalette({
   const handleDeleteConfirm = useCallback(async () => {
     if (noteToDelete) {
       try {
-        await deleteNote(noteToDelete);
+        await deleteNote(noteToDelete.folder, noteToDelete.id);
         setNoteToDelete(null);
         setDeleteDialogOpen(false);
         onClose();
@@ -554,14 +547,22 @@ export function CommandPalette({
                   {filteredNotes.slice(0, 10).map((note, i) => {
                     const title = cleanTitle(note.title);
                     const firstLetter = title.charAt(0).toUpperCase();
+                    const folderLabel = showMultipleFolders
+                      ? note.folder.split('/').pop()
+                      : null;
                     // Clean subtitle: treat whitespace-only or &nbsp; as empty
-                    const cleanSubtitle = note.preview
+                    const rawPreview = note.preview
                       ?.replace(/&nbsp;/g, " ")
                       .replace(/\u00A0/g, " ")
                       .trim();
+                    const cleanSubtitle = folderLabel
+                      ? rawPreview
+                        ? `${folderLabel}/ · ${rawPreview}`
+                        : `${folderLabel}/`
+                      : rawPreview;
                     const index = commandsCount + i;
                     return (
-                      <div key={note.id} data-index={index}>
+                      <div key={`${note.folder}::${note.id}`} data-index={index}>
                         <CommandItem
                           label={title}
                           subtitle={cleanSubtitle}

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { useNotes } from "../../context/NotesContext";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useNotesData, useNotesActions } from "../../context/NotesContext";
+import { FolderSection } from "../notes/FolderSection";
+import { FolderTreeView } from "../notes/FolderTreeView";
 import { NoteList } from "../notes/NoteList";
 import { Footer } from "./Footer";
 import { IconButton, Input } from "../ui";
@@ -8,19 +10,43 @@ import {
   XIcon,
   SearchIcon,
   SearchOffIcon,
+  ListTreeIcon,
+  ListIcon2,
 } from "../icons";
 import { mod, shift, isMac } from "../../lib/platform";
+
+type ViewMode = "flat" | "tree";
+
+function getStoredViewMode(): ViewMode {
+  try {
+    const v = localStorage.getItem("sidebar_view_mode");
+    if (v === "tree") return "tree";
+  } catch {}
+  return "flat";
+}
 
 interface SidebarProps {
   onOpenSettings?: () => void;
 }
 
 export function Sidebar({ onOpenSettings }: SidebarProps) {
-  const { createNote, notes, search, searchQuery, clearSearch } = useNotes();
+  const { folders, notesByFolder, allNotes, searchQuery, searchResults } = useNotesData();
+  const { createNote, search, clearSearch } = useNotesActions();
   const [searchOpen, setSearchOpen] = useState(false);
   const [inputValue, setInputValue] = useState(searchQuery);
+  const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(() => {
+    try {
+      const stored = localStorage.getItem("sidebar_collapsed_folders");
+      if (stored) return new Set(JSON.parse(stored));
+    } catch {}
+    return new Set();
+  });
+  const [viewMode, setViewMode] = useState<ViewMode>(getStoredViewMode);
   const debounceRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const totalNotes = allNotes.length;
+  const isSearching = searchQuery.trim().length > 0;
 
   // Sync input with search query
   useEffect(() => {
@@ -32,7 +58,6 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       const value = e.target.value;
       setInputValue(value);
 
-      // Debounce search
       if (debounceRef.current) {
         clearTimeout(debounceRef.current);
       }
@@ -57,7 +82,6 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
   // Auto-focus search input when opened
   useEffect(() => {
     if (searchOpen) {
-      // Small delay to ensure the input is rendered
       requestAnimationFrame(() => {
         searchInputRef.current?.focus();
       });
@@ -83,11 +107,9 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       if (e.key === "Escape") {
         e.preventDefault();
         if (inputValue) {
-          // First escape: clear search
           setInputValue("");
           clearSearch();
         } else {
-          // Second escape: close search
           closeSearch();
         }
       }
@@ -100,6 +122,41 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     clearSearch();
   }, [clearSearch]);
 
+  const toggleViewMode = useCallback(() => {
+    setViewMode((prev) => {
+      const next = prev === "flat" ? "tree" : "flat";
+      try { localStorage.setItem("sidebar_view_mode", next); } catch {}
+      return next;
+    });
+  }, []);
+
+  const toggleFolderCollapse = useCallback((folder: string) => {
+    setCollapsedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(folder)) {
+        next.delete(folder);
+      } else {
+        next.add(folder);
+      }
+      try { localStorage.setItem("sidebar_collapsed_folders", JSON.stringify([...next])); } catch {}
+      return next;
+    });
+  }, []);
+
+  // Search results as NoteMetadata-shaped items for NoteList
+  const searchDisplayItems = useMemo(() => {
+    if (!isSearching) return [];
+    return searchResults.map((r) => ({
+      folder: r.folder,
+      id: r.id,
+      title: r.title,
+      preview: r.preview,
+      modified: r.modified,
+    }));
+  }, [isSearching, searchResults]);
+
+  const showMultipleFolders = folders.length > 1;
+
   return (
     <div className="w-64 h-full bg-bg-secondary border-r border-border flex flex-col select-none">
       {/* Drag region */}
@@ -108,7 +165,7 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
         <div className="flex items-center gap-1">
           <div className="font-medium text-base">Notes</div>
           <div className="text-text-muted font-medium text-2xs min-w-4.75 h-4.75 flex items-center justify-center px-1 bg-bg-muted rounded-sm mt-0.5 pt-px">
-            {notes.length}
+            {totalNotes}
           </div>
         </div>
         <div className="flex items-center gap-px">
@@ -123,8 +180,18 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             )}
           </IconButton>
           <IconButton
+            onClick={toggleViewMode}
+            title={viewMode === "flat" ? "Tree View" : "List View"}
+          >
+            {viewMode === "flat" ? (
+              <ListTreeIcon className="w-4.25 h-4.25 stroke-[1.5]" />
+            ) : (
+              <ListIcon2 className="w-4.25 h-4.25 stroke-[1.5]" />
+            )}
+          </IconButton>
+          <IconButton
             variant="ghost"
-            onClick={createNote}
+            onClick={() => createNote()}
             title={`New Note (${mod}${isMac ? "" : "+"}N)`}
           >
             <PlusIcon className="w-5.25 h-5.25 stroke-[1.4]" />
@@ -159,8 +226,46 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
           </div>
         )}
 
-        {/* Note list */}
-        <NoteList />
+        {/* Note list content */}
+        {isSearching ? (
+          // Search results: flat list across all folders
+          searchDisplayItems.length > 0 ? (
+            <NoteList
+              notes={searchDisplayItems}
+              showFolderLabel={showMultipleFolders}
+            />
+          ) : (
+            <div className="p-4 text-center text-sm text-text-muted select-none">
+              No results found
+            </div>
+          )
+        ) : totalNotes === 0 ? (
+          <div className="p-4 text-center text-sm text-text-muted select-none">
+            No notes yet
+          </div>
+        ) : showMultipleFolders ? (
+          // Multiple folders: show FolderSection per folder
+          folders.map((folder) => (
+            <FolderSection
+              key={folder}
+              folder={folder}
+              notes={notesByFolder[folder] || []}
+              isCollapsed={collapsedFolders.has(folder)}
+              viewMode={viewMode}
+              onToggleCollapse={() => toggleFolderCollapse(folder)}
+            />
+          ))
+        ) : (
+          // Single folder
+          folders.map((folder) => {
+            const notes = notesByFolder[folder] || [];
+            return viewMode === "tree" ? (
+              <FolderTreeView key={folder} folder={folder} notes={notes} />
+            ) : (
+              <NoteList key={folder} notes={notes} />
+            );
+          })
+        )}
       </div>
 
       {/* Footer with git status, commit, and settings */}

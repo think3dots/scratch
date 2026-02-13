@@ -1,6 +1,6 @@
-import { useCallback, useMemo, memo, useEffect, useRef, useState } from "react";
+import { useCallback, memo, useEffect, useRef, useState } from "react";
 import { Menu, MenuItem } from "@tauri-apps/api/menu";
-import { useNotes } from "../../context/NotesContext";
+import { useNotesData, useNotesActions } from "../../context/NotesContext";
 import {
   ListItem,
   AlertDialog,
@@ -13,14 +13,12 @@ import {
   AlertDialogTitle,
 } from "../ui";
 import { cleanTitle } from "../../lib/utils";
-import * as notesService from "../../services/notes";
-import type { Settings } from "../../types/note";
+import type { NoteMetadata, NoteRef } from "../../types/note";
 
 function formatDate(timestamp: number): string {
   const date = new Date(timestamp * 1000);
   const now = new Date();
 
-  // Get start of today, yesterday, etc. (midnight local time)
   const startOfToday = new Date(
     now.getFullYear(),
     now.getMonth(),
@@ -28,31 +26,25 @@ function formatDate(timestamp: number): string {
   );
   const startOfYesterday = new Date(startOfToday.getTime() - 86400000);
 
-  // Today: show time
   if (date >= startOfToday) {
     return date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
   }
 
-  // Yesterday
   if (date >= startOfYesterday) {
     return "Yesterday";
   }
 
-  // Calculate days ago
   const daysAgo =
     Math.floor((startOfToday.getTime() - date.getTime()) / 86400000) + 1;
 
-  // 2-6 days ago: show "X days ago"
   if (daysAgo <= 6) {
     return `${daysAgo} days ago`;
   }
 
-  // This year: show month and day
   if (date.getFullYear() === now.getFullYear()) {
     return date.toLocaleDateString([], { month: "short", day: "numeric" });
   }
 
-  // Different year: show full date
   return date.toLocaleDateString([], {
     month: "short",
     day: "numeric",
@@ -60,37 +52,42 @@ function formatDate(timestamp: number): string {
   });
 }
 
-// Memoized note item component
 interface NoteItemProps {
+  folder: string;
   id: string;
   title: string;
   preview?: string;
   modified: number;
   isSelected: boolean;
   isPinned: boolean;
-  onSelect: (id: string) => void;
-  onContextMenu: (e: React.MouseEvent, id: string) => void;
+  showFolderLabel?: boolean;
+  onSelect: (folder: string, id: string) => void;
+  onContextMenu: (e: React.MouseEvent, folder: string, id: string) => void;
 }
 
 const NoteItem = memo(function NoteItem({
+  folder,
   id,
   title,
   preview,
   modified,
   isSelected,
   isPinned,
+  showFolderLabel,
   onSelect,
   onContextMenu,
 }: NoteItemProps) {
-  const handleClick = useCallback(() => onSelect(id), [onSelect, id]);
+  const handleClick = useCallback(() => onSelect(folder, id), [onSelect, folder, id]);
   const handleContextMenu = useCallback(
-    (e: React.MouseEvent) => onContextMenu(e, id),
-    [onContextMenu, id]
+    (e: React.MouseEvent) => onContextMenu(e, folder, id),
+    [onContextMenu, folder, id]
   );
 
-  const folder = id.includes('/') ? id.substring(0, id.lastIndexOf('/')) : null;
-  const displayPreview = folder
-    ? preview ? `${folder}/ · ${preview}` : `${folder}/`
+  const subfolder = id.includes('/') ? id.substring(0, id.lastIndexOf('/')) : null;
+  const folderLabel = showFolderLabel ? folder.split('/').pop() : null;
+  const prefix = [folderLabel, subfolder].filter(Boolean).join('/');
+  const displayPreview = prefix
+    ? preview ? `${prefix}/ · ${preview}` : `${prefix}/`
     : preview;
 
   return (
@@ -106,45 +103,24 @@ const NoteItem = memo(function NoteItem({
   );
 });
 
-export function NoteList() {
-  const {
-    notes,
-    selectedNoteId,
-    selectNote,
-    deleteNote,
-    duplicateNote,
-    pinNote,
-    unpinNote,
-    isLoading,
-    searchQuery,
-    searchResults,
-  } = useNotes();
+interface NoteListProps {
+  notes: NoteMetadata[];
+  pinnedIds?: Set<string>;
+  showFolderLabel?: boolean;
+}
+
+export function NoteList({ notes, pinnedIds = new Set(), showFolderLabel }: NoteListProps) {
+  const { selectedNoteRef } = useNotesData();
+  const { selectNote, deleteNote, duplicateNote, pinNote, unpinNote } = useNotesActions();
 
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [noteToDelete, setNoteToDelete] = useState<string | null>(null);
-  const [settings, setSettings] = useState<Settings | null>(null);
+  const [noteToDelete, setNoteToDelete] = useState<NoteRef | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
-
-  // Load settings when notes change
-  useEffect(() => {
-    notesService
-      .getSettings()
-      .then(setSettings)
-      .catch((error) => {
-        console.error("Failed to load settings:", error);
-      });
-  }, [notes]);
-
-  // Calculate pinned IDs set for efficient lookup
-  const pinnedIds = useMemo(
-    () => new Set(settings?.pinnedNoteIds || []),
-    [settings]
-  );
 
   const handleDeleteConfirm = useCallback(async () => {
     if (noteToDelete) {
       try {
-        await deleteNote(noteToDelete);
+        await deleteNote(noteToDelete.folder, noteToDelete.id);
         setNoteToDelete(null);
         setDeleteDialogOpen(false);
       } catch (error) {
@@ -154,7 +130,7 @@ export function NoteList() {
   }, [noteToDelete, deleteNote]);
 
   const handleContextMenu = useCallback(
-    async (e: React.MouseEvent, noteId: string) => {
+    async (e: React.MouseEvent, folder: string, noteId: string) => {
       e.preventDefault();
       const isPinned = pinnedIds.has(noteId);
 
@@ -164,10 +140,7 @@ export function NoteList() {
             text: isPinned ? "Unpin" : "Pin",
             action: async () => {
               try {
-                await (isPinned ? unpinNote(noteId) : pinNote(noteId));
-                // Refresh settings after pin/unpin
-                const newSettings = await notesService.getSettings();
-                setSettings(newSettings);
+                await (isPinned ? unpinNote(folder, noteId) : pinNote(folder, noteId));
               } catch (error) {
                 console.error("Failed to pin/unpin note:", error);
               }
@@ -175,12 +148,12 @@ export function NoteList() {
           }),
           await MenuItem.new({
             text: "Duplicate",
-            action: () => duplicateNote(noteId),
+            action: () => duplicateNote(folder, noteId),
           }),
           await MenuItem.new({
             text: "Delete",
             action: () => {
-              setNoteToDelete(noteId);
+              setNoteToDelete({ folder, id: noteId });
               setDeleteDialogOpen(true);
             },
           }),
@@ -192,20 +165,7 @@ export function NoteList() {
     [pinnedIds, pinNote, unpinNote, duplicateNote]
   );
 
-  // Memoize display items to prevent recalculation on every render
-  const displayItems = useMemo(() => {
-    if (searchQuery.trim()) {
-      return searchResults.map((r) => ({
-        id: r.id,
-        title: r.title,
-        preview: r.preview,
-        modified: r.modified,
-      }));
-    }
-    return notes;
-  }, [searchQuery, searchResults, notes]);
-
-  // Listen for focus request from editor (when Escape is pressed)
+  // Listen for focus request from editor
   useEffect(() => {
     const handleFocusNoteList = () => {
       containerRef.current?.focus();
@@ -216,28 +176,8 @@ export function NoteList() {
       window.removeEventListener("focus-note-list", handleFocusNoteList);
   }, []);
 
-  if (isLoading && notes.length === 0) {
-    return (
-      <div className="p-4 text-center text-text-muted select-none">
-        Loading...
-      </div>
-    );
-  }
-
-  if (searchQuery.trim() && displayItems.length === 0) {
-    return (
-      <div className="p-4 text-center text-sm text-text-muted select-none">
-        No results found
-      </div>
-    );
-  }
-
-  if (displayItems.length === 0) {
-    return (
-      <div className="p-4 text-center text-sm text-text-muted select-none">
-        No notes yet
-      </div>
-    );
+  if (notes.length === 0) {
+    return null;
   }
 
   return (
@@ -247,22 +187,26 @@ export function NoteList() {
         tabIndex={0}
         className="flex flex-col gap-1 p-1.5 outline-none"
       >
-        {displayItems.map((item) => (
+        {notes.map((item) => (
           <NoteItem
-            key={item.id}
+            key={`${item.folder}::${item.id}`}
+            folder={item.folder}
             id={item.id}
             title={item.title}
             preview={item.preview}
             modified={item.modified}
-            isSelected={selectedNoteId === item.id}
+            isSelected={
+              selectedNoteRef?.folder === item.folder &&
+              selectedNoteRef?.id === item.id
+            }
             isPinned={pinnedIds.has(item.id)}
+            showFolderLabel={showFolderLabel}
             onSelect={selectNote}
             onContextMenu={handleContextMenu}
           />
         ))}
       </div>
 
-      {/* Delete confirmation dialog */}
       <AlertDialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>

@@ -1,6 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type { Note, NoteMetadata, Settings } from "../types/note";
 
+export async function getNotesFolders(): Promise<string[]> {
+  return invoke("get_notes_folders");
+}
+
 export async function getNotesFolder(): Promise<string | null> {
   return invoke("get_notes_folder");
 }
@@ -9,44 +13,51 @@ export async function setNotesFolder(path: string): Promise<void> {
   return invoke("set_notes_folder", { path });
 }
 
-export async function listNotes(): Promise<NoteMetadata[]> {
-  return invoke("list_notes");
+export async function addNotesFolder(path: string): Promise<void> {
+  return invoke("add_notes_folder", { path });
 }
 
-export async function readNote(id: string): Promise<Note> {
-  return invoke("read_note", { id });
+export async function removeNotesFolder(path: string): Promise<void> {
+  return invoke("remove_notes_folder", { path });
 }
 
-export async function saveNote(id: string | null, content: string): Promise<Note> {
-  return invoke("save_note", { id, content });
+export async function listNotes(folder: string): Promise<NoteMetadata[]> {
+  return invoke("list_notes", { folder });
 }
 
-export async function deleteNote(id: string): Promise<void> {
-  return invoke("delete_note", { id });
+export async function readNote(folder: string, id: string): Promise<Note> {
+  return invoke("read_note", { folder, id });
 }
 
-export async function createNote(): Promise<Note> {
-  return invoke("create_note");
+export async function saveNote(folder: string, id: string | null, content: string): Promise<Note> {
+  return invoke("save_note", { folder, id, content });
 }
 
-export async function duplicateNote(id: string): Promise<Note> {
-  // Read the original note, then create a new one with the same content
-  const original = await readNote(id);
-  const newNote = await createNote();
-  // Save with the original content (title will be extracted from content)
+export async function deleteNote(folder: string, id: string): Promise<void> {
+  return invoke("delete_note", { folder, id });
+}
+
+export async function createNote(folder: string): Promise<Note> {
+  return invoke("create_note", { folder });
+}
+
+export async function duplicateNote(folder: string, id: string): Promise<Note> {
+  const original = await readNote(folder, id);
+  const newNote = await createNote(folder);
   const duplicatedContent = original.content.replace(/^# (.+)$/m, (_, title) => `# ${title} (Copy)`);
-  return saveNote(newNote.id, duplicatedContent || original.content);
+  return saveNote(folder, newNote.id, duplicatedContent || original.content);
 }
 
-export async function getSettings(): Promise<Settings> {
-  return invoke("get_settings");
+export async function getSettings(folder: string): Promise<Settings> {
+  return invoke("get_settings", { folder });
 }
 
-export async function updateSettings(settings: Settings): Promise<void> {
-  return invoke("update_settings", { newSettings: settings });
+export async function updateSettings(folder: string, settings: Settings): Promise<void> {
+  return invoke("update_settings", { folder, newSettings: settings });
 }
 
 export interface SearchResult {
+  folder: string;
   id: string;
   title: string;
   preview: string;

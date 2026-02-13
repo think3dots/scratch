@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { toast } from "sonner";
-import { NotesProvider, useNotes } from "./context/NotesContext";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { NotesProvider, useNotesData, useNotesActions } from "./context/NotesContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { GitProvider } from "./context/GitContext";
 import { TooltipProvider, Toaster } from "./components/ui";
@@ -22,17 +23,19 @@ type ViewState = "notes" | "settings";
 
 function AppContent() {
   const {
-    notesFolder,
+    folders,
     isLoading,
-    createNote,
-    notes,
-    selectedNoteId,
-    selectNote,
+    allNotes,
+    selectedNoteRef,
     searchQuery,
     searchResults,
-    reloadCurrentNote,
     currentNote,
-  } = useNotes();
+  } = useNotesData();
+  const {
+    createNote,
+    selectNote,
+    reloadCurrentNote,
+  } = useNotesActions();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [view, setView] = useState<ViewState>("notes");
   const [sidebarVisible, setSidebarVisible] = useState(true);
@@ -47,14 +50,14 @@ function AppContent() {
   const toggleFocusMode = useCallback(() => {
     setFocusMode((prev) => {
       // Don't enter focus mode without a selected note
-      if (!prev && !selectedNoteId) return prev;
+      if (!prev && !selectedNoteRef) return prev;
       if (prev) {
         // Exiting focus mode — always restore sidebar
         setSidebarVisible(true);
       }
       return !prev;
     });
-  }, [selectedNoteId]);
+  }, [selectedNoteRef]);
 
   const toggleSettings = useCallback(() => {
     setView((prev) => (prev === "settings" ? "notes" : "settings"));
@@ -81,21 +84,15 @@ function AppContent() {
       setAiEditing(true);
 
       try {
-        // Execute Claude CLI on current file
         const result = await aiService.executeClaudeEdit(
           currentNote.path,
           prompt,
         );
 
-        // Reload the current note from disk
         await reloadCurrentNote();
 
-        // Show results
         if (result.success) {
-          // Close modal after success
           setAiModalOpen(false);
-
-          // Show success toast with Claude's response
           toast(<AiResponseToast output={result.output} />, {
             duration: Infinity,
             closeButton: true,
@@ -124,8 +121,8 @@ function AppContent() {
 
   // Memoize display items to prevent unnecessary recalculations
   const displayItems = useMemo(() => {
-    return searchQuery.trim() ? searchResults : notes;
-  }, [searchQuery, searchResults, notes]);
+    return searchQuery.trim() ? searchResults : allNotes;
+  }, [searchQuery, searchResults, allNotes]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -134,6 +131,20 @@ function AppContent() {
       const isInEditor = target.closest(".ProseMirror");
       const isInInput =
         target.tagName === "INPUT" || target.tagName === "TEXTAREA";
+
+      // Cmd+Shift+Enter - Toggle focus mode
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "Enter") {
+        e.preventDefault();
+        toggleFocusMode();
+        return;
+      }
+
+      // Escape exits focus mode (when not in editor input)
+      if (e.key === "Escape" && focusMode && !isInEditor && !isInInput) {
+        e.preventDefault();
+        toggleFocusMode();
+        return;
+      }
 
       // Cmd+, - Toggle settings (always works, even in settings)
       if ((e.metaKey || e.ctrlKey) && e.key === ",") {
@@ -147,13 +158,6 @@ function AppContent() {
         return;
       }
 
-      // Cmd+Shift+Enter - Toggle focus mode
-      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === "Enter") {
-        e.preventDefault();
-        toggleFocusMode();
-        return;
-      }
-
       // Cmd+Shift+M - Toggle markdown source mode
       if (
         (e.metaKey || e.ctrlKey) &&
@@ -162,13 +166,6 @@ function AppContent() {
       ) {
         e.preventDefault();
         window.dispatchEvent(new CustomEvent("toggle-source-mode"));
-        return;
-      }
-
-      // Escape exits focus mode when not in editor
-      if (e.key === "Escape" && focusMode && !isInEditor) {
-        e.preventDefault();
-        toggleFocusMode();
         return;
       }
 
@@ -212,7 +209,7 @@ function AppContent() {
         return;
       }
 
-      // Cmd+R - Reload current note (pull external changes)
+      // Cmd+R - Reload current note
       if ((e.metaKey || e.ctrlKey) && e.key === "r") {
         e.preventDefault();
         reloadCurrentNote();
@@ -224,7 +221,9 @@ function AppContent() {
         if (e.key === "ArrowDown" || e.key === "ArrowUp") {
           e.preventDefault();
           const currentIndex = displayItems.findIndex(
-            (n) => n.id === selectedNoteId,
+            (n) =>
+              n.folder === selectedNoteRef?.folder &&
+              n.id === selectedNoteRef?.id,
           );
           let newIndex: number;
 
@@ -236,12 +235,13 @@ function AppContent() {
               currentIndex > 0 ? currentIndex - 1 : displayItems.length - 1;
           }
 
-          selectNote(displayItems[newIndex].id);
+          const item = displayItems[newIndex];
+          selectNote(item.folder, item.id);
           return;
         }
 
         // Enter to focus editor
-        if (e.key === "Enter" && selectedNoteId) {
+        if (e.key === "Enter" && selectedNoteRef) {
           e.preventDefault();
           const editor = document.querySelector(".ProseMirror") as HTMLElement;
           if (editor) {
@@ -255,7 +255,6 @@ function AppContent() {
       if (e.key === "Escape" && isInEditor) {
         e.preventDefault();
         (target as HTMLElement).blur();
-        // Focus the note list for keyboard navigation
         window.dispatchEvent(new CustomEvent("focus-note-list"));
         return;
       }
@@ -264,7 +263,6 @@ function AppContent() {
     // Disable right-click context menu except in editor
     const handleContextMenu = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
-      // Allow context menu in editor (prose class) and inputs
       const isInEditor =
         target.closest(".prose") || target.closest(".ProseMirror");
       const isInput =
@@ -283,13 +281,13 @@ function AppContent() {
   }, [
     createNote,
     displayItems,
+    focusMode,
     reloadCurrentNote,
-    selectedNoteId,
+    selectedNoteRef,
     selectNote,
+    toggleFocusMode,
     toggleSettings,
     toggleSidebar,
-    toggleFocusMode,
-    focusMode,
     view,
   ]);
 
@@ -308,7 +306,7 @@ function AppContent() {
     );
   }
 
-  if (!notesFolder) {
+  if (folders.length === 0) {
     return <FolderPicker />;
   }
 
@@ -374,7 +372,7 @@ function AppContent() {
   );
 }
 
-// Shared update check — used by startup and manual "Check for Updates"
+// Shared update check
 async function showUpdateToast(): Promise<"update" | "no-update" | "error"> {
   try {
     const update = await checkForUpdate();
@@ -388,7 +386,6 @@ async function showUpdateToast(): Promise<"update" | "no-update" | "error"> {
     }
     return "no-update";
   } catch (err) {
-    // Network errors and 404s (no release published yet) are not real failures
     const msg = String(err);
     if (
       msg.includes("404") ||
@@ -451,7 +448,6 @@ function UpdateToast({
 }
 
 function App() {
-  // Add platform class for OS-specific styling (e.g., keyboard shortcuts)
   useEffect(() => {
     const isMac = /Mac|iPhone|iPad|iPod/.test(navigator.userAgent);
     document.documentElement.classList.add(
@@ -459,7 +455,6 @@ function App() {
     );
   }, []);
 
-  // Check for app updates on startup
   useEffect(() => {
     const timer = setTimeout(() => showUpdateToast(), 3000);
     return () => clearTimeout(timer);

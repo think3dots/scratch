@@ -19,6 +19,7 @@ mod git;
 // Note metadata for list display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteMetadata {
+    pub folder: String,
     pub id: String,
     pub title: String,
     pub preview: String,
@@ -28,6 +29,7 @@ pub struct NoteMetadata {
 // Full note content
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Note {
+    pub folder: String,
     pub id: String,
     pub title: String,
     pub content: String,
@@ -79,10 +81,13 @@ pub struct EditorFontSettings {
     pub line_height: Option<f32>,         // default 1.6
 }
 
-// App config (stored in app data directory - just the notes folder path)
+// App config (stored in app data directory)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AppConfig {
-    pub notes_folder: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes_folder: Option<String>, // legacy, migrated on startup
+    #[serde(default)]
+    pub notes_folders: Vec<String>, // ordered list of folder paths
 }
 
 // Per-folder settings (stored in .scratch/settings.json within notes folder)
@@ -104,6 +109,7 @@ pub struct Settings {
 // Search result
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchResult {
+    pub folder: String,
     pub id: String,
     pub title: String,
     pub preview: String,
@@ -241,6 +247,7 @@ impl SearchIndex {
             let preview = generate_preview(content);
 
             results.push(SearchResult {
+                folder: String::new(), // populated by caller
                 id,
                 title,
                 preview,
@@ -296,13 +303,13 @@ impl SearchIndex {
     }
 }
 
-// App state with improved structure
+// App state with per-folder maps
 pub struct AppState {
-    pub app_config: RwLock<AppConfig>,  // notes_folder path (stored in app data)
-    pub settings: RwLock<Settings>,      // per-folder settings (stored in .scratch/)
-    pub notes_cache: RwLock<HashMap<String, NoteMetadata>>,
-    pub file_watcher: Mutex<Option<FileWatcherState>>,
-    pub search_index: Mutex<Option<SearchIndex>>,
+    pub app_config: RwLock<AppConfig>,
+    pub folder_settings: RwLock<HashMap<String, Settings>>,
+    pub folder_caches: RwLock<HashMap<String, HashMap<String, NoteMetadata>>>,
+    pub folder_watchers: Mutex<HashMap<String, FileWatcherState>>,
+    pub folder_indexes: Mutex<HashMap<String, SearchIndex>>,
     pub debounce_map: Arc<Mutex<HashMap<PathBuf, Instant>>>,
 }
 
@@ -310,10 +317,10 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             app_config: RwLock::new(AppConfig::default()),
-            settings: RwLock::new(Settings::default()),
-            notes_cache: RwLock::new(HashMap::new()),
-            file_watcher: Mutex::new(None),
-            search_index: Mutex::new(None),
+            folder_settings: RwLock::new(HashMap::new()),
+            folder_caches: RwLock::new(HashMap::new()),
+            folder_watchers: Mutex::new(HashMap::new()),
+            folder_indexes: Mutex::new(HashMap::new()),
             debounce_map: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -587,11 +594,17 @@ fn get_settings_path(notes_folder: &str) -> PathBuf {
     scratch_dir.join("settings.json")
 }
 
-// Get search index path
-fn get_search_index_path(app: &AppHandle) -> Result<PathBuf> {
+// Get search index path for a specific folder (uses hash of folder path)
+fn get_search_index_path_for_folder(app: &AppHandle, folder: &str) -> Result<PathBuf> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
     let app_data = app.path().app_data_dir()?;
-    std::fs::create_dir_all(&app_data)?;
-    Ok(app_data.join("search_index"))
+    let indexes_dir = app_data.join("search_indexes");
+    std::fs::create_dir_all(&indexes_dir)?;
+    let mut hasher = DefaultHasher::new();
+    folder.hash(&mut hasher);
+    let hash = format!("{:x}", hasher.finish());
+    Ok(indexes_dir.join(hash))
 }
 
 // Load app config from disk (notes folder path)
@@ -666,22 +679,9 @@ fn normalize_notes_folder_path(path: &str) -> Result<PathBuf, String> {
     Ok(PathBuf::from(trimmed))
 }
 
-// TAURI COMMANDS
-
-#[tauri::command]
-fn get_notes_folder(state: State<AppState>) -> Option<String> {
-    state
-        .app_config
-        .read()
-        .expect("app_config read lock")
-        .notes_folder
-        .clone()
-}
-
-#[tauri::command]
-fn set_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Result<(), String> {
-    let path_buf = normalize_notes_folder_path(&path)?;
-    let normalized_path = path_buf.to_string_lossy().into_owned();
+// Helper: initialize a folder's resources (settings, index, directories)
+fn init_folder(app: &AppHandle, folder: &str, state: &AppState) -> Result<(), String> {
+    let path_buf = PathBuf::from(folder);
 
     // Verify it's a valid directory
     if !path_buf.exists() {
@@ -696,60 +696,171 @@ fn set_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Res
     let scratch_dir = path_buf.join(".scratch");
     std::fs::create_dir_all(&scratch_dir).map_err(|e| e.to_string())?;
 
-    // Verify write access early to avoid later silent failures
+    // Verify write access
     let write_test_path = scratch_dir.join(".write-test");
     std::fs::write(&write_test_path, b"ok")
         .map_err(|e| format!("Notes folder is not writable: {}", e))?;
     let _ = std::fs::remove_file(&write_test_path);
 
-    // Load per-folder settings (starts fresh with defaults if none exist)
-    let settings = load_settings(&normalized_path);
-
-    // Update app config
+    // Load per-folder settings
+    let settings = load_settings(folder);
     {
-        let mut app_config = state.app_config.write().expect("app_config write lock");
-        app_config.notes_folder = Some(normalized_path.clone());
-    }
-
-    // Update settings in memory
-    {
-        let mut current_settings = state.settings.write().expect("settings write lock");
-        *current_settings = settings;
-    }
-
-    // Save app config to disk
-    {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+        let mut folder_settings = state.folder_settings.write().expect("folder_settings write lock");
+        folder_settings.insert(folder.to_string(), settings);
     }
 
     // Initialize search index
-    if let Ok(index_path) = get_search_index_path(&app) {
+    if let Ok(index_path) = get_search_index_path_for_folder(app, folder) {
         if let Ok(search_index) = SearchIndex::new(&index_path) {
             let _ = search_index.rebuild_index(&path_buf);
-            let mut index = state.search_index.lock().expect("search index mutex");
-            *index = Some(search_index);
+            let mut indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+            indexes.insert(folder.to_string(), search_index);
         }
     }
 
     Ok(())
 }
 
-#[tauri::command]
-async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
+// TAURI COMMANDS
 
+#[tauri::command]
+fn get_notes_folders(state: State<AppState>) -> Vec<String> {
+    state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .notes_folders
+        .clone()
+}
+
+// Legacy compat: returns first folder
+#[tauri::command]
+fn get_notes_folder(state: State<AppState>) -> Option<String> {
+    state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .notes_folders
+        .first()
+        .cloned()
+}
+
+#[tauri::command]
+fn add_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Result<(), String> {
+    let path_buf = normalize_notes_folder_path(&path)?;
+    let normalized_path = path_buf.to_string_lossy().into_owned();
+
+    // Check if already added
+    {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        if app_config.notes_folders.contains(&normalized_path) {
+            return Ok(());
+        }
+    }
+
+    init_folder(&app, &normalized_path, &state)?;
+
+    // Update app config
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        app_config.notes_folders.push(normalized_path);
+        app_config.notes_folder = None; // clear legacy field
+    }
+
+    // Save config
+    {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn remove_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Result<(), String> {
+    // Remove from config
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        app_config.notes_folders.retain(|f| f != &path);
+    }
+
+    // Clean up state
+    {
+        let mut settings = state.folder_settings.write().expect("folder_settings write lock");
+        settings.remove(&path);
+    }
+    {
+        let mut caches = state.folder_caches.write().expect("folder_caches write lock");
+        caches.remove(&path);
+    }
+    {
+        let mut watchers = state.folder_watchers.lock().expect("folder_watchers mutex");
+        watchers.remove(&path);
+    }
+    {
+        let mut indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        indexes.remove(&path);
+    }
+
+    // Save config
+    {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+// Legacy compat: replaces all folders with a single one
+#[tauri::command]
+fn set_notes_folder(app: AppHandle, path: String, state: State<AppState>) -> Result<(), String> {
+    let path_buf = normalize_notes_folder_path(&path)?;
+    let normalized_path = path_buf.to_string_lossy().into_owned();
+
+    // Clear existing state
+    {
+        let mut settings = state.folder_settings.write().expect("folder_settings write lock");
+        settings.clear();
+    }
+    {
+        let mut caches = state.folder_caches.write().expect("folder_caches write lock");
+        caches.clear();
+    }
+    {
+        let mut watchers = state.folder_watchers.lock().expect("folder_watchers mutex");
+        watchers.clear();
+    }
+    {
+        let mut indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        indexes.clear();
+    }
+
+    init_folder(&app, &normalized_path, &state)?;
+
+    // Update app config
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        app_config.notes_folders = vec![normalized_path];
+        app_config.notes_folder = None;
+    }
+
+    // Save config
+    {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_notes(folder: String, state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, String> {
     let path = PathBuf::from(&folder);
     if !path.exists() {
         return Ok(vec![]);
     }
 
+    let folder_clone = folder.clone();
     let path_clone = path.clone();
     let discovered = tokio::task::spawn_blocking(move || {
         use walkdir::WalkDir;
@@ -787,6 +898,7 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
     let mut notes: Vec<NoteMetadata> = discovered
         .into_iter()
         .map(|(id, title, preview, modified)| NoteMetadata {
+            folder: folder_clone.clone(),
             id,
             title,
             preview,
@@ -796,10 +908,10 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
 
     // Load pinned note IDs from settings
     let pinned_ids: HashSet<String> = {
-        let settings = state.settings.read().expect("settings read lock");
+        let settings = state.folder_settings.read().expect("folder_settings read lock");
         settings
-            .pinned_note_ids
-            .as_ref()
+            .get(&folder)
+            .and_then(|s| s.pinned_note_ids.as_ref())
             .map(|ids| ids.iter().cloned().collect())
             .unwrap_or_default()
     };
@@ -810,15 +922,16 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
         let b_pinned = pinned_ids.contains(&b.id);
 
         match (a_pinned, b_pinned) {
-            (true, false) => std::cmp::Ordering::Less,    // a pinned, b not -> a first
-            (false, true) => std::cmp::Ordering::Greater, // b pinned, a not -> b first
-            _ => b.modified.cmp(&a.modified),             // both same status -> sort by date (newest first)
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => b.modified.cmp(&a.modified),
         }
     });
 
-    // Update cache efficiently
+    // Update per-folder cache
     {
-        let mut cache = state.notes_cache.write().expect("cache write lock");
+        let mut caches = state.folder_caches.write().expect("folder_caches write lock");
+        let cache = caches.entry(folder).or_default();
         cache.clear();
         for note in &notes {
             cache.insert(note.id.clone(), note.clone());
@@ -829,15 +942,7 @@ async fn list_notes(state: State<'_, AppState>) -> Result<Vec<NoteMetadata>, Str
 }
 
 #[tauri::command]
-async fn read_note(id: String, state: State<'_, AppState>) -> Result<Note, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
-
+async fn read_note(folder: String, id: String) -> Result<Note, String> {
     let folder_path = PathBuf::from(&folder);
     let file_path = abs_path_from_id(&folder_path, &id)?;
     if !file_path.exists() {
@@ -859,6 +964,7 @@ async fn read_note(id: String, state: State<'_, AppState>) -> Result<Note, Strin
         .unwrap_or(0);
 
     Ok(Note {
+        folder,
         id,
         title: extract_title(&content),
         content,
@@ -869,17 +975,11 @@ async fn read_note(id: String, state: State<'_, AppState>) -> Result<Note, Strin
 
 #[tauri::command]
 async fn save_note(
+    folder: String,
     id: Option<String>,
     content: String,
     state: State<'_, AppState>,
 ) -> Result<Note, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
     let folder_path = PathBuf::from(&folder);
 
     let title = extract_title(&content);
@@ -960,8 +1060,8 @@ async fn save_note(
 
     // Update search index (delete old entry if renamed, then add new)
     {
-        let index = state.search_index.lock().expect("search index mutex");
-        if let Some(ref search_index) = *index {
+        let indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        if let Some(search_index) = indexes.get(&folder) {
             if let Some((ref old_id_str, _)) = old_id {
                 let _ = search_index.delete_note(old_id_str);
             }
@@ -971,11 +1071,14 @@ async fn save_note(
 
     // Update cache (remove old entry if renamed)
     if let Some((ref old_id_str, _)) = old_id {
-        let mut cache = state.notes_cache.write().expect("cache write lock");
-        cache.remove(old_id_str);
+        let mut caches = state.folder_caches.write().expect("folder_caches write lock");
+        if let Some(cache) = caches.get_mut(&folder) {
+            cache.remove(old_id_str);
+        }
     }
 
     Ok(Note {
+        folder,
         id: final_id,
         title,
         content,
@@ -985,15 +1088,7 @@ async fn save_note(
 }
 
 #[tauri::command]
-async fn delete_note(id: String, state: State<'_, AppState>) -> Result<(), String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
-
+async fn delete_note(folder: String, id: String, state: State<'_, AppState>) -> Result<(), String> {
     let folder_path = PathBuf::from(&folder);
     let file_path = abs_path_from_id(&folder_path, &id)?;
     if file_path.exists() {
@@ -1004,30 +1099,25 @@ async fn delete_note(id: String, state: State<'_, AppState>) -> Result<(), Strin
 
     // Update search index
     {
-        let index = state.search_index.lock().expect("search index mutex");
-        if let Some(ref search_index) = *index {
+        let indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        if let Some(search_index) = indexes.get(&folder) {
             let _ = search_index.delete_note(&id);
         }
     }
 
     // Remove from cache
     {
-        let mut cache = state.notes_cache.write().expect("cache write lock");
-        cache.remove(&id);
+        let mut caches = state.folder_caches.write().expect("folder_caches write lock");
+        if let Some(cache) = caches.get_mut(&folder) {
+            cache.remove(&id);
+        }
     }
 
     Ok(())
 }
 
 #[tauri::command]
-async fn create_note(state: State<'_, AppState>) -> Result<Note, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
+async fn create_note(folder: String, state: State<'_, AppState>) -> Result<Note, String> {
     let folder_path = PathBuf::from(&folder);
 
     // Generate unique ID
@@ -1057,13 +1147,14 @@ async fn create_note(state: State<'_, AppState>) -> Result<Note, String> {
 
     // Update search index
     {
-        let index = state.search_index.lock().expect("search index mutex");
-        if let Some(ref search_index) = *index {
+        let indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        if let Some(search_index) = indexes.get(&folder) {
             let _ = search_index.index_note(&final_id, "Untitled", &content, modified);
         }
     }
 
     Ok(Note {
+        folder,
         id: final_id,
         title: "Untitled".to_string(),
         content,
@@ -1073,27 +1164,31 @@ async fn create_note(state: State<'_, AppState>) -> Result<Note, String> {
 }
 
 #[tauri::command]
-fn get_settings(state: State<AppState>) -> Settings {
-    state.settings.read().expect("settings read lock").clone()
+fn get_settings(folder: String, state: State<AppState>) -> Settings {
+    state
+        .folder_settings
+        .read()
+        .expect("folder_settings read lock")
+        .get(&folder)
+        .cloned()
+        .unwrap_or_default()
 }
 
 #[tauri::command]
 fn update_settings(
+    folder: String,
     new_settings: Settings,
     state: State<AppState>,
 ) -> Result<(), String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone().ok_or("Notes folder not set")?
-    };
-
     {
-        let mut settings = state.settings.write().expect("settings write lock");
-        *settings = new_settings;
+        let mut settings_map = state.folder_settings.write().expect("folder_settings write lock");
+        settings_map.insert(folder.clone(), new_settings);
     }
 
-    let settings = state.settings.read().expect("settings read lock");
-    save_settings(&folder, &settings).map_err(|e| e.to_string())?;
+    let settings_map = state.folder_settings.read().expect("folder_settings read lock");
+    if let Some(settings) = settings_map.get(&folder) {
+        save_settings(&folder, settings).map_err(|e| e.to_string())?;
+    }
 
     Ok(())
 }
@@ -1105,96 +1200,104 @@ async fn search_notes(query: String, state: State<'_, AppState>) -> Result<Vec<S
         return Ok(vec![]);
     }
 
-    // Check if search index is available and use it (scoped to drop lock before await)
-    let indexed_result = {
-        let index = state.search_index.lock().expect("search index mutex");
-        (*index).as_ref().map(|search_index| {
-            search_index.search(&trimmed_query, 20).map_err(|e| e.to_string())
-        })
-    };
-
-    match indexed_result {
-        Some(Ok(results)) if !results.is_empty() => Ok(results),
-        Some(Ok(_)) => {
-            // Tantivy can miss partial/fuzzy matches; fall back to substring search.
-            fallback_search(&trimmed_query, &state).await
-        }
-        Some(Err(e)) => {
-            eprintln!("Tantivy search error, falling back to substring search: {}", e);
-            fallback_search(&trimmed_query, &state).await
-        }
-        None => {
-            // Fallback to simple search if index not available
-            fallback_search(&trimmed_query, &state).await
-        }
-    }
-}
-
-// Fallback search when Tantivy index isn't available - searches title and full content
-async fn fallback_search(query: &str, state: &State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
-    let folder = {
+    let folders: Vec<String> = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
+        app_config.notes_folders.clone()
     };
 
-    let folder = match folder {
-        Some(f) => f,
-        None => return Ok(vec![]),
-    };
+    // Search all folder indexes, merge results tagged with folder
+    let mut all_results: Vec<SearchResult> = Vec::new();
+    let mut had_index = false;
 
-    // Collect cache data upfront to avoid holding lock during async operations
-    let cache_data: Vec<(String, String, String, i64)> = {
-        let cache = state.notes_cache.read().expect("cache read lock");
-        cache
-            .values()
-            .map(|note| {
-                (
-                    note.id.clone(),
-                    note.title.clone(),
-                    note.preview.clone(),
-                    note.modified,
-                )
-            })
-            .collect()
-    };
-
-    let folder_path = PathBuf::from(&folder);
-    let query_lower = query.to_lowercase();
-    let mut results: Vec<SearchResult> = Vec::new();
-
-    for (id, title, preview, modified) in cache_data {
-        let title_lower = title.to_lowercase();
-
-        let mut score = 0.0f32;
-        if title_lower.contains(&query_lower) {
-            score += 50.0;
-        }
-
-        // Read file content asynchronously and search in it
-        let file_path = match abs_path_from_id(&folder_path, &id) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        if let Ok(content) = tokio::fs::read_to_string(&file_path).await {
-            let content_lower = content.to_lowercase();
-            if content_lower.contains(&query_lower) {
-                // Higher score if in title, lower if only in content
-                if score == 0.0 {
-                    score += 10.0;
-                } else {
-                    score += 5.0;
+    {
+        let indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+        for folder in &folders {
+            if let Some(search_index) = indexes.get(folder) {
+                had_index = true;
+                match search_index.search(&trimmed_query, 20) {
+                    Ok(results) => {
+                        for r in results {
+                            all_results.push(SearchResult {
+                                folder: folder.clone(),
+                                ..r
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Tantivy search error for folder {}: {}", folder, e);
+                    }
                 }
             }
         }
+    }
 
-        if score > 0.0 {
-            results.push(SearchResult {
-                id,
-                title,
-                preview,
-                modified,
-                score,
-            });
+    if !had_index || all_results.is_empty() {
+        // Fallback to substring search across all folders
+        return fallback_search(&trimmed_query, &folders, &state).await;
+    }
+
+    // Sort by score descending, limit to 20
+    all_results.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    all_results.truncate(20);
+
+    Ok(all_results)
+}
+
+// Fallback search across all folders
+async fn fallback_search(query: &str, folders: &[String], state: &State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
+    let query_lower = query.to_lowercase();
+    let mut results: Vec<SearchResult> = Vec::new();
+
+    for folder in folders {
+        // Collect cache data for this folder
+        let cache_data: Vec<(String, String, String, i64)> = {
+            let caches = state.folder_caches.read().expect("folder_caches read lock");
+            caches
+                .get(folder)
+                .map(|cache| {
+                    cache
+                        .values()
+                        .map(|note| (note.id.clone(), note.title.clone(), note.preview.clone(), note.modified))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        let folder_path = PathBuf::from(folder);
+
+        for (id, title, preview, modified) in cache_data {
+            let title_lower = title.to_lowercase();
+
+            let mut score = 0.0f32;
+            if title_lower.contains(&query_lower) {
+                score += 50.0;
+            }
+
+            let file_path = match abs_path_from_id(&folder_path, &id) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if let Ok(content) = tokio::fs::read_to_string(&file_path).await {
+                let content_lower = content.to_lowercase();
+                if content_lower.contains(&query_lower) {
+                    if score == 0.0 {
+                        score += 10.0;
+                    } else {
+                        score += 5.0;
+                    }
+                }
+            }
+
+            if score > 0.0 {
+                results.push(SearchResult {
+                    folder: folder.clone(),
+                    id,
+                    title,
+                    preview,
+                    modified,
+                    score,
+                });
+            }
         }
     }
 
@@ -1207,6 +1310,7 @@ async fn fallback_search(query: &str, state: &State<'_, AppState>) -> Result<Vec
 // File watcher event payload
 #[derive(Clone, Serialize)]
 struct FileChangeEvent {
+    folder: String,
     kind: String,
     path: String,
     changed_ids: Vec<String>,
@@ -1219,6 +1323,7 @@ fn setup_file_watcher(
 ) -> Result<FileWatcherState, String> {
     let folder_path = PathBuf::from(notes_folder);
     let notes_root = folder_path.clone();
+    let folder_key = notes_folder.to_string();
     let app_handle = app.clone();
 
     let watcher = RecommendedWatcher::new(
@@ -1251,15 +1356,14 @@ fn setup_file_watcher(
                         notify::EventKind::Create(_) => "created",
                         notify::EventKind::Modify(_) => "modified",
                         notify::EventKind::Remove(_) => "deleted",
-                        // Some backends emit Any for renames or unclassified changes
                         notify::EventKind::Any => "modified",
                         _ => continue,
                     };
 
-                    // Update search index for external file changes
+                    // Update search index for this folder
                     if let Some(state) = app_handle.try_state::<AppState>() {
-                        let index = state.search_index.lock().expect("search index mutex");
-                        if let Some(ref search_index) = *index {
+                        let indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
+                        if let Some(search_index) = indexes.get(&folder_key) {
                             match kind {
                                 "created" | "modified" => {
                                     match std::fs::read_to_string(path) {
@@ -1274,7 +1378,6 @@ fn setup_file_watcher(
                                             let _ = search_index.index_note(&note_id, &title, &content, modified);
                                         }
                                         Err(_) => {
-                                            // File gone between event and read — treat as deletion
                                             if !path.exists() {
                                                 let _ = search_index.delete_note(&note_id);
                                             }
@@ -1289,8 +1392,6 @@ fn setup_file_watcher(
                         }
                     }
 
-                    // Determine the actual kind for the frontend event
-                    // (a "modified" event on a non-existent file is really a delete)
                     let effective_kind = if kind == "modified" && !path.exists() {
                         "deleted"
                     } else {
@@ -1300,6 +1401,7 @@ fn setup_file_watcher(
                     let _ = app_handle.emit(
                         "file-change",
                         FileChangeEvent {
+                            folder: folder_key.clone(),
                             kind: effective_kind.to_string(),
                             path: path.to_string_lossy().into_owned(),
                             changed_ids: vec![note_id.clone()],
@@ -1314,7 +1416,6 @@ fn setup_file_watcher(
 
     let mut watcher = watcher;
 
-    // Watch the notes folder recursively for .md files in subfolders
     watcher
         .watch(&folder_path, RecursiveMode::Recursive)
         .map_err(|e| e.to_string())?;
@@ -1324,25 +1425,27 @@ fn setup_file_watcher(
 
 #[tauri::command]
 fn start_file_watcher(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let folder = {
+    let folders: Vec<String> = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        app_config.notes_folders.clone()
     };
 
     // Clean up debounce map before starting
     cleanup_debounce_map(&state.debounce_map);
 
-    let watcher_state = setup_file_watcher(
-        app,
-        &folder,
-        Arc::clone(&state.debounce_map),
-    )?;
+    let mut watchers = state.folder_watchers.lock().expect("folder_watchers mutex");
+    watchers.clear();
 
-    let mut file_watcher = state.file_watcher.lock().expect("file watcher mutex");
-    *file_watcher = Some(watcher_state);
+    for folder in &folders {
+        match setup_file_watcher(app.clone(), folder, Arc::clone(&state.debounce_map)) {
+            Ok(watcher_state) => {
+                watchers.insert(folder.clone(), watcher_state);
+            }
+            Err(e) => {
+                eprintln!("Failed to set up file watcher for {}: {}", folder, e);
+            }
+        }
+    }
 
     Ok(())
 }
@@ -1354,21 +1457,13 @@ fn copy_to_clipboard(app: AppHandle, text: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn save_clipboard_image(
+    folder: String,
     base64_data: String,
-    state: State<'_, AppState>,
 ) -> Result<String, String> {
     // Guard against empty clipboard payload
     if base64_data.trim().is_empty() {
         return Err("Clipboard data is empty".to_string());
     }
-
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
 
     // Decode base64
     let image_data = base64::engine::general_purpose::STANDARD
@@ -1413,17 +1508,9 @@ async fn save_clipboard_image(
 
 #[tauri::command]
 async fn copy_image_to_assets(
+    folder: String,
     source_path: String,
-    state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
-    };
-
     let source = PathBuf::from(&source_path);
     if !source.exists() {
         return Err("Source image file does not exist".to_string());
@@ -1472,24 +1559,21 @@ async fn copy_image_to_assets(
 
 #[tauri::command]
 fn rebuild_search_index(app: AppHandle, state: State<AppState>) -> Result<(), String> {
-    let folder = {
+    let folders: Vec<String> = {
         let app_config = state.app_config.read().expect("app_config read lock");
-        app_config
-            .notes_folder
-            .clone()
-            .ok_or("Notes folder not set")?
+        app_config.notes_folders.clone()
     };
 
-    let index_path = get_search_index_path(&app).map_err(|e| e.to_string())?;
+    let mut indexes = state.folder_indexes.lock().expect("folder_indexes mutex");
 
-    // Create new index
-    let search_index = SearchIndex::new(&index_path).map_err(|e| e.to_string())?;
-    search_index
-        .rebuild_index(&PathBuf::from(&folder))
-        .map_err(|e| e.to_string())?;
-
-    let mut index = state.search_index.lock().expect("search index mutex");
-    *index = Some(search_index);
+    for folder in &folders {
+        let index_path = get_search_index_path_for_folder(&app, folder).map_err(|e| e.to_string())?;
+        let search_index = SearchIndex::new(&index_path).map_err(|e| e.to_string())?;
+        search_index
+            .rebuild_index(&PathBuf::from(folder))
+            .map_err(|e| e.to_string())?;
+        indexes.insert(folder.clone(), search_index);
+    }
 
     Ok(())
 }
@@ -1596,31 +1680,16 @@ async fn git_is_available() -> bool {
 }
 
 #[tauri::command]
-async fn git_get_status(state: State<'_, AppState>) -> Result<git::GitStatus, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
-    };
-
-    match folder {
-        Some(path) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                git::get_status(&PathBuf::from(path))
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-        None => Ok(git::GitStatus::default()),
-    }
+async fn git_get_status(folder: String) -> Result<git::GitStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::get_status(&PathBuf::from(folder))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn git_init_repo(state: State<'_, AppState>) -> Result<(), String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone().ok_or("Notes folder not set")?
-    };
-
+async fn git_init_repo(folder: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         git::git_init(&PathBuf::from(folder))
     })
@@ -1629,104 +1698,47 @@ async fn git_init_repo(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn git_commit(message: String, state: State<'_, AppState>) -> Result<git::GitResult, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
-    };
-
-    match folder {
-        Some(path) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                git::commit_all(&PathBuf::from(path), &message)
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-        None => Ok(git::GitResult {
-            success: false,
-            message: None,
-            error: Some("Notes folder not set".to_string()),
-        }),
-    }
+async fn git_commit(folder: String, message: String) -> Result<git::GitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::commit_all(&PathBuf::from(folder), &message)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn git_push(state: State<'_, AppState>) -> Result<git::GitResult, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
-    };
-
-    match folder {
-        Some(path) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                git::push(&PathBuf::from(path))
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-        None => Ok(git::GitResult {
-            success: false,
-            message: None,
-            error: Some("Notes folder not set".to_string()),
-        }),
-    }
+async fn git_push(folder: String) -> Result<git::GitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::push(&PathBuf::from(folder))
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn git_add_remote(url: String, state: State<'_, AppState>) -> Result<git::GitResult, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
-    };
-
-    match folder {
-        Some(path) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                git::add_remote(&PathBuf::from(path), &url)
-            })
-            .await
-            .map_err(|e| e.to_string())
-        }
-        None => Ok(git::GitResult {
-            success: false,
-            message: None,
-            error: Some("Notes folder not set".to_string()),
-        }),
-    }
+async fn git_add_remote(folder: String, url: String) -> Result<git::GitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::add_remote(&PathBuf::from(folder), &url)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-async fn git_push_with_upstream(state: State<'_, AppState>) -> Result<git::GitResult, String> {
-    let folder = {
-        let app_config = state.app_config.read().expect("app_config read lock");
-        app_config.notes_folder.clone()
-    };
-
-    match folder {
-        Some(path) => {
-            tauri::async_runtime::spawn_blocking(move || {
-                // Get current branch first
-                let status = git::get_status(&PathBuf::from(&path));
-                match status.current_branch {
-                    Some(branch) => git::push_with_upstream(&PathBuf::from(&path), &branch),
-                    None => git::GitResult {
-                        success: false,
-                        message: None,
-                        error: Some("No current branch found".to_string()),
-                    },
-                }
-            })
-            .await
-            .map_err(|e| e.to_string())
+async fn git_push_with_upstream(folder: String) -> Result<git::GitResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let status = git::get_status(&PathBuf::from(&folder));
+        match status.current_branch {
+            Some(branch) => git::push_with_upstream(&PathBuf::from(&folder), &branch),
+            None => git::GitResult {
+                success: false,
+                message: None,
+                error: Some("No current branch found".to_string()),
+            },
         }
-        None => Ok(git::GitResult {
-            success: false,
-            message: None,
-            error: Some("Notes folder not set".to_string()),
-        }),
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 // Check if Claude CLI is installed
@@ -1981,59 +1993,73 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
-            // Load app config on startup (contains notes folder path)
+            // Load app config on startup
             let mut app_config = load_app_config(app.handle());
 
-            // Normalize legacy/invalid saved paths (e.g. file:// URI from older builds)
-            if let Some(saved_path) = app_config.notes_folder.clone() {
-                match normalize_notes_folder_path(&saved_path) {
-                    Ok(normalized) if normalized.is_dir() => {
-                        let normalized_str = normalized.to_string_lossy().into_owned();
-                        if normalized_str != saved_path {
-                            app_config.notes_folder = Some(normalized_str);
-                            let _ = save_app_config(app.handle(), &app_config);
-                        }
-                    }
+            // Migration: if legacy notes_folder is set and notes_folders is empty, migrate
+            if app_config.notes_folders.is_empty() {
+                if let Some(ref legacy_folder) = app_config.notes_folder {
+                    app_config.notes_folders.push(legacy_folder.clone());
+                    app_config.notes_folder = None;
+                    let _ = save_app_config(app.handle(), &app_config);
+                }
+            } else {
+                // Clear legacy field if notes_folders is populated
+                if app_config.notes_folder.is_some() {
+                    app_config.notes_folder = None;
+                    let _ = save_app_config(app.handle(), &app_config);
+                }
+            }
+
+            // Normalize folder paths
+            let mut normalized_folders = Vec::new();
+            let mut changed = false;
+            for folder in &app_config.notes_folders {
+                match normalize_notes_folder_path(folder) {
                     Ok(normalized) => {
-                        // Path is structurally valid but not currently a directory
-                        // (e.g., unmounted drive). Preserve the user's preference.
-                        eprintln!("Notes folder not found (may be temporarily unavailable): {:?}", normalized);
+                        let normalized_str = normalized.to_string_lossy().into_owned();
+                        if normalized_str != *folder {
+                            changed = true;
+                        }
+                        if !normalized.is_dir() {
+                            eprintln!("Notes folder not found (may be temporarily unavailable): {:?}", normalized);
+                        }
+                        normalized_folders.push(normalized_str);
                     }
                     Err(_) => {
-                        app_config.notes_folder = None;
-                        let _ = save_app_config(app.handle(), &app_config);
+                        changed = true;
+                        // Skip invalid paths
+                    }
+                }
+            }
+            if changed {
+                app_config.notes_folders = normalized_folders.clone();
+                let _ = save_app_config(app.handle(), &app_config);
+            }
+
+            // Initialize per-folder settings and search indexes
+            let mut folder_settings = HashMap::new();
+            let mut folder_indexes = HashMap::new();
+
+            for folder in &app_config.notes_folders {
+                // Load settings
+                folder_settings.insert(folder.clone(), load_settings(folder));
+
+                // Initialize search index
+                if let Ok(index_path) = get_search_index_path_for_folder(app.handle(), folder) {
+                    if let Ok(search_index) = SearchIndex::new(&index_path) {
+                        let _ = search_index.rebuild_index(&PathBuf::from(folder));
+                        folder_indexes.insert(folder.clone(), search_index);
                     }
                 }
             }
 
-            // Load per-folder settings if notes folder is set
-            let settings = if let Some(ref folder) = app_config.notes_folder {
-                load_settings(folder)
-            } else {
-                Settings::default()
-            };
-
-            // Initialize search index if notes folder is set
-            let search_index = if let Some(ref folder) = app_config.notes_folder {
-                if let Ok(index_path) = get_search_index_path(app.handle()) {
-                    SearchIndex::new(&index_path)
-                        .ok()
-                        .inspect(|idx| {
-                            let _ = idx.rebuild_index(&PathBuf::from(folder));
-                        })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
             let state = AppState {
                 app_config: RwLock::new(app_config),
-                settings: RwLock::new(settings),
-                notes_cache: RwLock::new(HashMap::new()),
-                file_watcher: Mutex::new(None),
-                search_index: Mutex::new(search_index),
+                folder_settings: RwLock::new(folder_settings),
+                folder_caches: RwLock::new(HashMap::new()),
+                folder_watchers: Mutex::new(HashMap::new()),
+                folder_indexes: Mutex::new(folder_indexes),
                 debounce_map: Arc::new(Mutex::new(HashMap::new())),
             };
             app.manage(state);
@@ -2041,7 +2067,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_notes_folder,
+            get_notes_folders,
             set_notes_folder,
+            add_notes_folder,
+            remove_notes_folder,
             list_notes,
             read_note,
             save_note,

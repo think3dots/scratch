@@ -1,8 +1,9 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { toast } from "sonner";
-import { useNotes } from "../../context/NotesContext";
+import { useNotesData, useNotesActions } from "../../context/NotesContext";
 import { useTheme } from "../../context/ThemeContext";
 import { useGit } from "../../context/GitContext";
 import { showUpdateToast } from "../../App";
@@ -10,19 +11,17 @@ import { Button } from "../ui";
 import { Input } from "../ui";
 import {
   FolderIcon,
-  FoldersIcon,
   RefreshCwIcon,
   ExternalLinkIcon,
   SpinnerIcon,
   CloudPlusIcon,
+  TrashIcon,
+  PlusIcon,
 } from "../icons";
 
-// Format remote URL for display - extract user/repo from full URL
+// Format remote URL for display
 function formatRemoteUrl(url: string | null): string {
   if (!url) return "Connected";
-  // Extract repo path from URL
-  // SSH: git@github.com:user/repo.git
-  // HTTPS: https://github.com/user/repo.git
   const sshMatch = url.match(/:([^/]+\/[^/]+?)(?:\.git)?$/);
   const httpsMatch = url.match(/\/([^/]+\/[^/]+?)(?:\.git)?$/);
   return sshMatch?.[1] || httpsMatch?.[1] || url;
@@ -31,12 +30,10 @@ function formatRemoteUrl(url: string | null): string {
 // Convert git remote URL to a browsable web URL
 function getRemoteWebUrl(url: string | null): string | null {
   if (!url) return null;
-  // SSH: git@github.com:user/repo.git -> https://github.com/user/repo
   const sshMatch = url.match(/^git@([^:]+):(.+?)(?:\.git)?$/);
   if (sshMatch) {
     return `https://${sshMatch[1]}/${sshMatch[2]}`;
   }
-  // HTTPS: https://github.com/user/repo.git -> https://github.com/user/repo
   const httpsMatch = url.match(/^(https?:\/\/.+?)(?:\.git)?$/);
   if (httpsMatch) {
     return httpsMatch[1];
@@ -45,7 +42,8 @@ function getRemoteWebUrl(url: string | null): string | null {
 }
 
 export function GeneralSettingsSection() {
-  const { notesFolder, setNotesFolder } = useNotes();
+  const { folders } = useNotesData();
+  const { addFolder, removeFolder } = useNotesActions();
   const { reloadSettings } = useTheme();
   const {
     status,
@@ -64,6 +62,7 @@ export function GeneralSettingsSection() {
   const [showRemoteInput, setShowRemoteInput] = useState(false);
   const [appVersion, setAppVersion] = useState<string>("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [folderToRemove, setFolderToRemove] = useState<string | null>(null);
 
   useEffect(() => {
     getVersion()
@@ -82,27 +81,42 @@ export function GeneralSettingsSection() {
     }
   };
 
-  const handleChangeFolder = async () => {
+  const handleAddFolder = useCallback(async () => {
     try {
-      const selected = await invoke<string | null>("open_folder_dialog", {
-        defaultPath: notesFolder || null,
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Add Notes Folder",
       });
 
-      if (selected) {
-        await setNotesFolder(selected);
-        // Reload theme/font settings from the new folder's .scratch/settings.json
+      if (selected && typeof selected === "string") {
+        await addFolder(selected);
         await reloadSettings();
       }
     } catch (err) {
-      console.error("Failed to select folder:", err);
-      toast.error("Failed to select folder");
+      console.error("Failed to add folder:", err);
+      toast.error("Failed to add folder");
     }
-  };
+  }, [addFolder, reloadSettings]);
 
-  const handleOpenFolder = async () => {
-    if (!notesFolder) return;
+  const handleRemoveFolder = useCallback(async (folder: string) => {
+    setFolderToRemove(folder);
+  }, []);
+
+  const confirmRemoveFolder = useCallback(async () => {
+    if (!folderToRemove) return;
     try {
-      await invoke("reveal_in_file_manager", { path: notesFolder });
+      await removeFolder(folderToRemove);
+      setFolderToRemove(null);
+    } catch (err) {
+      console.error("Failed to remove folder:", err);
+      toast.error("Failed to remove folder");
+    }
+  }, [folderToRemove, removeFolder]);
+
+  const handleOpenFolder = async (folder: string) => {
+    try {
+      await invoke("reveal_in_file_manager", { path: folder });
     } catch (err) {
       console.error("Failed to open folder:", err);
       toast.error("Failed to open folder");
@@ -118,20 +132,15 @@ export function GeneralSettingsSection() {
     }
   };
 
-  // Format path for display - truncate middle if too long
-  const formatPath = (path: string | null): string => {
-    if (!path) return "Not set";
+  const formatPath = (path: string): string => {
     const maxLength = 50;
     if (path.length <= maxLength) return path;
-
-    // Show start and end of path
     const start = path.slice(0, 20);
     const end = path.slice(-25);
     return `${start}...${end}`;
   };
 
   const handleAddRemote = async () => {
-    // Guard against concurrent submissions
     if (isAddingRemote) return;
     if (!remoteUrl.trim()) return;
     const success = await addRemote(remoteUrl.trim());
@@ -153,45 +162,97 @@ export function GeneralSettingsSection() {
 
   return (
     <div className="space-y-8">
-      {/* Folder Location */}
+      {/* Folder Locations */}
       <section>
-        <h2 className="text-xl font-medium mb-0.5">Folder Location</h2>
+        <h2 className="text-xl font-medium mb-0.5">Notes Folders</h2>
         <p className="text-sm text-text-muted mb-4">
-          Your notes are stored as markdown files in this folder
+          Your notes are stored as markdown files in these folders
         </p>
-        <div className="flex items-center gap-2.5 p-2.5 rounded-[10px] border border-border mb-2.5">
-          <div className="p-2 rounded-md bg-bg-muted">
-            <FolderIcon className="w-4.5 h-4.5 stroke-[1.5] text-text-muted" />
-          </div>
-          <p
-            className="text-sm text-text-muted truncate"
-            title={notesFolder || undefined}
-          >
-            {formatPath(notesFolder)}
-          </p>
+        <div className="space-y-2 mb-3">
+          {folders.map((folder) => {
+            const folderName = folder.split('/').pop() || folder;
+            return (
+              <div
+                key={folder}
+                className="flex items-center gap-2.5 p-2.5 rounded-[10px] border border-border"
+              >
+                <div className="p-2 rounded-md bg-bg-muted">
+                  <FolderIcon className="w-4.5 h-4.5 stroke-[1.5] text-text-muted" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-medium text-text truncate">
+                    {folderName}
+                  </div>
+                  <div
+                    className="text-xs text-text-muted truncate"
+                    title={folder}
+                  >
+                    {formatPath(folder)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    onClick={() => handleOpenFolder(folder)}
+                    variant="ghost"
+                    size="sm"
+                    className="text-xs"
+                  >
+                    Open
+                  </Button>
+                  {folders.length > 1 && (
+                    <Button
+                      onClick={() => handleRemoveFolder(folder)}
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs text-text-muted hover:text-red-500"
+                    >
+                      <TrashIcon className="w-3.5 h-3.5 stroke-[1.5]" />
+                    </Button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
         </div>
-        <div className="flex items-center gap-1">
-          <Button
-            onClick={handleChangeFolder}
-            variant="outline"
-            size="md"
-            className="gap-1.25"
-          >
-            <FoldersIcon className="w-4.5 h-4.5 stroke-[1.5]" />
-            Change Folder
-          </Button>
-          {notesFolder && (
-            <Button
-              onClick={handleOpenFolder}
-              variant="ghost"
-              size="md"
-              className="gap-1.25 text-text"
-            >
-              Open Folder
-            </Button>
-          )}
-        </div>
+        <Button
+          onClick={handleAddFolder}
+          variant="outline"
+          size="md"
+          className="gap-1.25"
+        >
+          <PlusIcon className="w-4 h-4 stroke-[1.5]" />
+          Add Folder
+        </Button>
       </section>
+
+      {/* Remove folder confirmation */}
+      {folderToRemove && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
+          <div className="bg-bg rounded-xl border border-border p-6 max-w-md mx-4 shadow-2xl">
+            <h3 className="text-lg font-medium mb-2">Remove folder?</h3>
+            <p className="text-sm text-text-muted mb-4">
+              This will remove <strong>{folderToRemove.split('/').pop()}</strong> from
+              Scratch. Your files will not be deleted from disk.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button
+                onClick={() => setFolderToRemove(null)}
+                variant="ghost"
+                size="sm"
+              >
+                Cancel
+              </Button>
+              <Button
+                onClick={confirmRemoveFolder}
+                variant="outline"
+                size="sm"
+              >
+                Remove
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Divider */}
       <div className="border-t border-border border-dashed" />

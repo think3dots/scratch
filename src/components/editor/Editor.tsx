@@ -35,7 +35,7 @@ function isAllowedUrlScheme(url: string): boolean {
 }
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Menu, MenuItem, PredefinedMenuItem } from "@tauri-apps/api/menu";
-import { useNotes } from "../../context/NotesContext";
+import { useNotesData, useNotesActions } from "../../context/NotesContext";
 import { useTheme } from "../../context/ThemeContext";
 import { Frontmatter } from "./Frontmatter";
 import { LinkEditor } from "./LinkEditor";
@@ -343,22 +343,20 @@ interface EditorProps {
   focusMode?: boolean;
 }
 
-export function Editor({
-  onToggleSidebar,
-  sidebarVisible,
-  focusMode,
-}: EditorProps) {
+export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorProps) {
   const {
-    notes,
+    allNotes,
     currentNote,
+    hasExternalChanges,
+    reloadVersion,
+  } = useNotesData();
+  const {
     saveNote,
     createNote,
-    hasExternalChanges,
     reloadCurrentNote,
-    reloadVersion,
     pinNote,
     unpinNote,
-  } = useNotes();
+  } = useNotesActions();
   const { textDirection } = useTheme();
   const [isSaving, setIsSaving] = useState(false);
   // Force re-render when selection changes to update toolbar active states
@@ -407,9 +405,9 @@ export function Editor({
 
   // Load settings when note changes or notes are refreshed (e.g., after pin/unpin)
   useEffect(() => {
-    if (currentNote?.id) {
+    if (currentNote?.folder && currentNote?.id) {
       notesService
-        .getSettings()
+        .getSettings(currentNote.folder)
         .then(setSettings)
         .catch((error) => {
           console.error("Failed to load settings:", error);
@@ -420,7 +418,7 @@ export function Editor({
           );
         });
     }
-  }, [currentNote?.id, notes]);
+  }, [currentNote?.folder, currentNote?.id, allNotes]);
 
   // Calculate if current note is pinned
   const isPinned =
@@ -521,13 +519,18 @@ export function Editor({
     [],
   );
 
+  // Track which folder is loaded in the editor (alongside loadedNoteIdRef)
+  const loadedNoteFolderRef = useRef<string | null>(null);
+
   // Immediate save function (used for flushing)
   const saveImmediately = useCallback(
     async (noteId: string, content: string) => {
+      const folder = loadedNoteFolderRef.current;
+      if (!folder) return;
       setIsSaving(true);
       try {
         lastSaveRef.current = { noteId, content };
-        await saveNote(content, noteId);
+        await saveNote(content, folder, noteId);
       } finally {
         setIsSaving(false);
       }
@@ -647,15 +650,17 @@ export function Editor({
               const base64 = (reader.result as string).split(",")[1]; // Remove data:image/...;base64, prefix
 
               try {
+                const noteFolder = loadedNoteFolderRef.current;
+                if (!noteFolder) return;
+
                 // Save clipboard image
                 const relativePath = await invoke<string>(
                   "save_clipboard_image",
-                  { base64Data: base64 },
+                  { folder: noteFolder, base64Data: base64 },
                 );
 
-                // Get notes folder and construct absolute path using Tauri's join
-                const notesFolder = await invoke<string>("get_notes_folder");
-                const absolutePath = await join(notesFolder, relativePath);
+                // Construct absolute path using Tauri's join
+                const absolutePath = await join(noteFolder, relativePath);
 
                 // Convert to Tauri asset URL
                 const assetUrl = convertFileSrc(absolutePath);
@@ -729,6 +734,7 @@ export function Editor({
 
   // Track which note's content is currently loaded in the editor
   const loadedNoteIdRef = useRef<string | null>(null);
+  // loadedNoteFolderRef is declared above (near saveImmediately)
   // Track the modified timestamp of the loaded content
   const loadedModifiedRef = useRef<number | null>(null);
   // Track the last save (note ID and content) to detect our own saves vs external changes
@@ -831,6 +837,7 @@ export function Editor({
         lastSave?.content === currentNote.content
       ) {
         loadedNoteIdRef.current = currentNote.id;
+        loadedNoteFolderRef.current = currentNote.folder;
         loadedModifiedRef.current = currentNote.modified;
         lastSaveRef.current = null;
         // If user typed during the rename, flush with the now-correct ID
@@ -886,6 +893,7 @@ export function Editor({
     const loadingNoteId = currentNote.id;
 
     loadedNoteIdRef.current = loadingNoteId;
+    loadedNoteFolderRef.current = currentNote.folder;
     loadedModifiedRef.current = currentNote.modified;
 
     isLoadingRef.current = true;
@@ -1083,7 +1091,7 @@ export function Editor({
     });
   }, [editor]);
 
-  // Image handler
+  // Image handler - needs currentNote for folder path
   const handleAddImage = useCallback(async () => {
     if (!editor) return;
     const selected = await openDialog({
@@ -1097,14 +1105,17 @@ export function Editor({
     });
     if (selected) {
       try {
+        const folder = currentNote?.folder;
+        if (!folder) return;
+
         // Copy image to assets folder and get relative path (assets/filename.ext)
         const relativePath = await invoke<string>("copy_image_to_assets", {
+          folder,
           sourcePath: selected as string,
         });
 
-        // Get notes folder and construct absolute path using Tauri's join
-        const notesFolder = await invoke<string>("get_notes_folder");
-        const absolutePath = await join(notesFolder, relativePath);
+        // Construct absolute path using Tauri's join
+        const absolutePath = await join(folder, relativePath);
 
         // Convert to Tauri asset URL
         const assetUrl = convertFileSrc(absolutePath);
@@ -1115,7 +1126,7 @@ export function Editor({
         console.error("Failed to add image:", error);
       }
     }
-  }, [editor]);
+  }, [editor, currentNote?.folder]);
 
   // Listen for slash command image insertion
   useEffect(() => {
@@ -1314,7 +1325,7 @@ export function Editor({
               Pick up where you left off, or start something new
             </p>
             <Button
-              onClick={createNote}
+              onClick={() => createNote()}
               variant="secondary"
               size="md"
               className="mt-4"
@@ -1333,182 +1344,181 @@ export function Editor({
 
   return (
     <div className="flex-1 flex flex-col bg-bg overflow-hidden">
-      {/* Drag region with sidebar toggle, date and save status */}
-      <div
-        className={cn(
-          "h-11 shrink-0 flex items-center justify-between px-3",
-          !sidebarVisible && "pl-22",
-          focusMode && "pl-22",
-        )}
-        data-tauri-drag-region
-      >
-        <div
-          className={`titlebar-no-drag flex items-center gap-1 min-w-0 transition-opacity duration-1000 delay-500 ${focusMode ? "opacity-0 pointer-events-none" : "opacity-100"}`}
-        >
-          {onToggleSidebar && (
-            <IconButton
-              onClick={onToggleSidebar}
-              title={
-                sidebarVisible
-                  ? `Hide sidebar (${mod}${isMac ? "" : "+"}\\)`
-                  : `Show sidebar (${mod}${isMac ? "" : "+"}\\)`
-              }
-              className="shrink-0"
-            >
-              <PanelLeftIcon className="w-4.5 h-4.5 stroke-[1.5]" />
-            </IconButton>
-          )}
-          <span className="text-xs text-text-muted mb-px truncate">
-            {formatDateTime(currentNote.modified)}
-          </span>
-        </div>
-        <div
-          className={`titlebar-no-drag flex items-center gap-px shrink-0 transition-opacity duration-1000 delay-500 ${focusMode ? "opacity-0 pointer-events-none" : "opacity-100"}`}
-        >
-          {hasExternalChanges ? (
-            <Tooltip
-              content={`External changes detected (${mod}${isMac ? "" : "+"}R to refresh)`}
-            >
-              <button
-                onClick={reloadCurrentNote}
-                className="h-7 px-2 flex items-center gap-1 text-xs text-text-muted hover:bg-bg-emphasis rounded transition-colors font-medium"
-              >
-                <RefreshCwIcon className="w-4 h-4 stroke-[1.6]" />
-                <span>Refresh</span>
-              </button>
-            </Tooltip>
-          ) : isSaving ? (
-            <Tooltip content="Saving...">
-              <div className="h-7 w-7 flex items-center justify-center">
-                <SpinnerIcon className="w-4.5 h-4.5 text-text-muted/40 stroke-[1.5] animate-spin" />
-              </div>
-            </Tooltip>
-          ) : (
-            <Tooltip content="All changes saved">
-              <div className="h-7 w-7 flex items-center justify-center rounded-full">
-                <CircleCheckIcon className="w-4.5 h-4.5 mt-px stroke-[1.5] text-text-muted/40" />
-              </div>
-            </Tooltip>
-          )}
-          {currentNote && (
-            <Tooltip content={isPinned ? "Unpin note" : "Pin note"}>
-              <IconButton
-                onClick={async () => {
-                  if (!currentNote) return;
-                  try {
-                    if (isPinned) {
-                      await unpinNote(currentNote.id);
-                      toast.success("Note unpinned");
-                    } else {
-                      await pinNote(currentNote.id);
-                      toast.success("Note pinned");
-                    }
-                    // Reload settings to update isPinned state
-                    const updatedSettings = await notesService.getSettings();
-                    setSettings(updatedSettings);
-                  } catch (error) {
-                    console.error("Failed to pin/unpin note:", error);
-                    toast.error(
-                      `Failed to ${isPinned ? "unpin" : "pin"} note: ${
-                        error instanceof Error ? error.message : "Unknown error"
-                      }`,
-                    );
+      {/* Drag region - thin in focus mode, full controls otherwise */}
+      {focusMode ? (
+        <div className="h-1.5 shrink-0" data-tauri-drag-region />
+      ) : (
+        <>
+          <div
+            className={cn(
+              "h-11 shrink-0 flex items-center justify-between px-3",
+              !sidebarVisible && "pl-22",
+            )}
+            data-tauri-drag-region
+          >
+            <div className="titlebar-no-drag flex items-center gap-1 min-w-0">
+              {onToggleSidebar && (
+                <IconButton
+                  onClick={onToggleSidebar}
+                  title={
+                    sidebarVisible
+                      ? `Hide sidebar (${mod}${isMac ? "" : "+"}\\)`
+                      : `Show sidebar (${mod}${isMac ? "" : "+"}\\)`
                   }
-                }}
-              >
-                <PinIcon
-                  className={cn(
-                    "w-5 h-5 stroke-[1.3]",
-                    isPinned && "fill-current",
-                  )}
-                />
-              </IconButton>
-            </Tooltip>
-          )}
-          {currentNote && (
-            <Tooltip content={`Find in note (${mod}${isMac ? "" : "+"}F)`}>
-              <IconButton onClick={() => setSearchOpen(true)}>
-                <SearchIcon className="w-4.25 h-4.25 stroke-[1.6]" />
-              </IconButton>
-            </Tooltip>
-          )}
-          {currentNote && (
-            <Tooltip
-              content={
-                sourceMode
-                  ? `View Formatted (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}M)`
-                  : `View Markdown Source (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}M)`
-              }
-            >
-              <IconButton onClick={toggleSourceMode}>
-                {sourceMode ? (
-                  <MarkdownOffIcon className="w-4.75 h-4.75 stroke-[1.4]" />
-                ) : (
-                  <MarkdownIcon className="w-4.75 h-4.75 stroke-[1.4]" />
-                )}
-              </IconButton>
-            </Tooltip>
-          )}
-          <DropdownMenu.Root open={copyMenuOpen} onOpenChange={setCopyMenuOpen}>
-            <Tooltip
-              content={`Copy as... (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}C)`}
-            >
-              <DropdownMenu.Trigger asChild>
-                <IconButton>
-                  <CopyIcon className="w-4.25 h-4.25 stroke-[1.6]" />
+                  className="shrink-0"
+                >
+                  <PanelLeftIcon className="w-4.5 h-4.5 stroke-[1.5]" />
                 </IconButton>
-              </DropdownMenu.Trigger>
-            </Tooltip>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                className="min-w-35 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
-                sideOffset={5}
-                align="end"
-                onCloseAutoFocus={(e) => {
-                  // Prevent focus returning to trigger button
-                  e.preventDefault();
-                }}
-                onKeyDown={(e) => {
-                  // Stop arrow keys from bubbling to note list navigation
-                  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-                    e.stopPropagation();
+              )}
+              <span className="text-xs text-text-muted mb-px truncate">
+                {formatDateTime(currentNote.modified)}
+              </span>
+            </div>
+            <div className="titlebar-no-drag flex items-center gap-px shrink-0">
+              {hasExternalChanges ? (
+                <Tooltip
+                  content={`External changes detected (${mod}${isMac ? "" : "+"}R to refresh)`}
+                >
+                  <button
+                    onClick={reloadCurrentNote}
+                    className="h-7 px-2 flex items-center gap-1 text-xs text-text-muted hover:bg-bg-emphasis rounded transition-colors font-medium"
+                  >
+                    <RefreshCwIcon className="w-4 h-4 stroke-[1.6]" />
+                    <span>Refresh</span>
+                  </button>
+                </Tooltip>
+              ) : isSaving ? (
+                <Tooltip content="Saving...">
+                  <div className="h-7 w-7 flex items-center justify-center">
+                    <SpinnerIcon className="w-4.5 h-4.5 text-text-muted/40 stroke-[1.5] animate-spin" />
+                  </div>
+                </Tooltip>
+              ) : (
+                <Tooltip content="All changes saved">
+                  <div className="h-7 w-7 flex items-center justify-center rounded-full">
+                    <CircleCheckIcon className="w-4.5 h-4.5 mt-px stroke-[1.5] text-text-muted/40" />
+                  </div>
+                </Tooltip>
+              )}
+              {currentNote && (
+                <Tooltip content={isPinned ? "Unpin note" : "Pin note"}>
+                  <IconButton
+                    onClick={async () => {
+                      if (!currentNote) return;
+                      try {
+                        if (isPinned) {
+                          await unpinNote(currentNote.folder, currentNote.id);
+                          toast.success("Note unpinned");
+                        } else {
+                          await pinNote(currentNote.folder, currentNote.id);
+                          toast.success("Note pinned");
+                        }
+                        // Reload settings to update isPinned state
+                        const updatedSettings = await notesService.getSettings(currentNote.folder);
+                        setSettings(updatedSettings);
+                      } catch (error) {
+                        console.error("Failed to pin/unpin note:", error);
+                        toast.error(
+                          `Failed to ${isPinned ? "unpin" : "pin"} note: ${
+                            error instanceof Error ? error.message : "Unknown error"
+                          }`,
+                        );
+                      }
+                    }}
+                  >
+                    <PinIcon
+                      className={cn(
+                        "w-5 h-5 stroke-[1.3]",
+                        isPinned && "fill-current",
+                      )}
+                    />
+                  </IconButton>
+                </Tooltip>
+              )}
+              {currentNote && (
+                <Tooltip content={`Find in note (${mod}${isMac ? "" : "+"}F)`}>
+                  <IconButton onClick={() => setSearchOpen(true)}>
+                    <SearchIcon className="w-4.25 h-4.25 stroke-[1.6]" />
+                  </IconButton>
+                </Tooltip>
+              )}
+              {currentNote && (
+                <Tooltip
+                  content={
+                    sourceMode
+                      ? `View Formatted (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}M)`
+                      : `View Markdown Source (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}M)`
                   }
-                }}
-              >
-                <DropdownMenu.Item
-                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
-                  onSelect={handleCopyMarkdown}
                 >
-                  Markdown
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
-                  onSelect={handleCopyPlainText}
+                  <IconButton onClick={toggleSourceMode}>
+                    {sourceMode ? (
+                      <MarkdownOffIcon className="w-4.75 h-4.75 stroke-[1.4]" />
+                    ) : (
+                      <MarkdownIcon className="w-4.75 h-4.75 stroke-[1.4]" />
+                    )}
+                  </IconButton>
+                </Tooltip>
+              )}
+              <DropdownMenu.Root open={copyMenuOpen} onOpenChange={setCopyMenuOpen}>
+                <Tooltip
+                  content={`Copy as... (${mod}${isMac ? "" : "+"}${shift}${isMac ? "" : "+"}C)`}
                 >
-                  Plain Text
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
-                  onSelect={handleCopyHtml}
-                >
-                  HTML
-                </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
-        </div>
-      </div>
+                  <DropdownMenu.Trigger asChild>
+                    <IconButton>
+                      <CopyIcon className="w-4.25 h-4.25 stroke-[1.6]" />
+                    </IconButton>
+                  </DropdownMenu.Trigger>
+                </Tooltip>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    className="min-w-35 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
+                    sideOffset={5}
+                    align="end"
+                    onCloseAutoFocus={(e) => {
+                      // Prevent focus returning to trigger button
+                      e.preventDefault();
+                    }}
+                    onKeyDown={(e) => {
+                      // Stop arrow keys from bubbling to note list navigation
+                      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+                        e.stopPropagation();
+                      }
+                    }}
+                  >
+                    <DropdownMenu.Item
+                      className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
+                      onSelect={handleCopyMarkdown}
+                    >
+                      Markdown
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
+                      onSelect={handleCopyPlainText}
+                    >
+                      Plain Text
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
+                      onSelect={handleCopyHtml}
+                    >
+                      HTML
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            </div>
+          </div>
 
-      {/* Format Bar */}
-      <div
-        className={`transition-all duration-1000 delay-500 ${focusMode || sourceMode ? "opacity-0 max-h-0 overflow-hidden pointer-events-none" : "opacity-100 max-h-20"}`}
-      >
-        <FormatBar
-          editor={editor}
-          onAddLink={handleAddLink}
-          onAddImage={handleAddImage}
-        />
-      </div>
+          {/* Format Bar - hidden in source mode */}
+          {!sourceMode && (
+            <FormatBar
+              editor={editor}
+              onAddLink={handleAddLink}
+              onAddImage={handleAddImage}
+            />
+          )}
+        </>
+      )}
 
       {/* Editor content area */}
       <div

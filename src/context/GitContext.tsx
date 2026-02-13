@@ -15,6 +15,7 @@ import { useNotesData } from "./NotesContext";
 
 interface GitContextValue {
   // State
+  activeFolder: string | null;
   status: GitStatus | null;
   isLoading: boolean;
   isCommitting: boolean;
@@ -36,7 +37,9 @@ interface GitContextValue {
 const GitContext = createContext<GitContextValue | null>(null);
 
 export function GitProvider({ children }: { children: ReactNode }) {
-  const { notesFolder } = useNotesData();
+  const { selectedNoteRef, folders } = useNotesData();
+  const activeFolder = selectedNoteRef?.folder || folders[0] || null;
+
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isCommitting, setIsCommitting] = useState(false);
@@ -45,25 +48,25 @@ export function GitProvider({ children }: { children: ReactNode }) {
   const [gitAvailable, setGitAvailable] = useState(false);
   const [lastError, setLastError] = useState<string | null>(null);
 
-  // Use refs to avoid dependency cycles
   const hasLoadedRef = useRef(false);
   const refreshInFlightRef = useRef(false);
+  const activeFolderRef = useRef(activeFolder);
+  activeFolderRef.current = activeFolder;
 
   const refreshStatus = useCallback(async () => {
-    if (!notesFolder) return;
+    const folder = activeFolderRef.current;
+    if (!folder) return;
 
-    // Prevent concurrent refreshes from piling up
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
 
-    // Only show loading spinner on the very first load
     const isInitialLoad = !hasLoadedRef.current;
     if (isInitialLoad) {
       setIsLoading(true);
     }
 
     try {
-      const newStatus = await gitService.getGitStatus();
+      const newStatus = await gitService.getGitStatus(folder);
       hasLoadedRef.current = true;
       setStatus(newStatus);
       if (newStatus.error) {
@@ -77,11 +80,13 @@ export function GitProvider({ children }: { children: ReactNode }) {
         setIsLoading(false);
       }
     }
-  }, [notesFolder]);
+  }, []);
 
   const initRepo = useCallback(async () => {
+    const folder = activeFolderRef.current;
+    if (!folder) return false;
     try {
-      await gitService.initGitRepo();
+      await gitService.initGitRepo(folder);
       await refreshStatus();
       return true;
     } catch (err) {
@@ -91,9 +96,11 @@ export function GitProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus]);
 
   const commit = useCallback(async (message: string) => {
+    const folder = activeFolderRef.current;
+    if (!folder) return false;
     setIsCommitting(true);
     try {
-      const result = await gitService.gitCommit(message);
+      const result = await gitService.gitCommit(folder, message);
       if (result.error) {
         setLastError(result.error);
         return false;
@@ -109,9 +116,11 @@ export function GitProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus]);
 
   const push = useCallback(async () => {
+    const folder = activeFolderRef.current;
+    if (!folder) return false;
     setIsPushing(true);
     try {
-      const result = await gitService.gitPush();
+      const result = await gitService.gitPush(folder);
       if (result.error) {
         setLastError(result.error);
         return false;
@@ -127,9 +136,11 @@ export function GitProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus]);
 
   const addRemote = useCallback(async (url: string) => {
+    const folder = activeFolderRef.current;
+    if (!folder) return false;
     setIsAddingRemote(true);
     try {
-      const result = await gitService.addRemote(url);
+      const result = await gitService.addRemote(folder, url);
       if (result.error) {
         setLastError(result.error);
         return false;
@@ -145,9 +156,11 @@ export function GitProvider({ children }: { children: ReactNode }) {
   }, [refreshStatus]);
 
   const pushWithUpstream = useCallback(async () => {
+    const folder = activeFolderRef.current;
+    if (!folder) return false;
     setIsPushing(true);
     try {
-      const result = await gitService.pushWithUpstream();
+      const result = await gitService.pushWithUpstream(folder);
       if (result.error) {
         setLastError(result.error);
         return false;
@@ -171,25 +184,25 @@ export function GitProvider({ children }: { children: ReactNode }) {
     gitService.isGitAvailable().then(setGitAvailable);
   }, []);
 
-  // Keep a stable ref so the file-change listener doesn't need to re-register
   const refreshStatusRef = useRef(refreshStatus);
   refreshStatusRef.current = refreshStatus;
 
-  // Refresh status when folder changes
+  // Refresh status when active folder changes
   useEffect(() => {
-    if (notesFolder && gitAvailable) {
+    hasLoadedRef.current = false;
+    if (activeFolder && gitAvailable) {
       refreshStatus();
+    } else {
+      setStatus(null);
     }
-  }, [notesFolder, gitAvailable, refreshStatus]);
+  }, [activeFolder, gitAvailable, refreshStatus]);
 
-  // Refresh status on file changes (debounced via existing file watcher)
-  // Uses a ref so the listener is registered only once
+  // Refresh on file changes
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let debounceTimer: number | undefined;
 
     listen("file-change", () => {
-      // Debounce git status refresh to avoid excessive calls
       if (debounceTimer) {
         clearTimeout(debounceTimer);
       }
@@ -208,6 +221,7 @@ export function GitProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<GitContextValue>(
     () => ({
+      activeFolder,
       status,
       isLoading,
       isCommitting,
@@ -224,6 +238,7 @@ export function GitProvider({ children }: { children: ReactNode }) {
       clearError,
     }),
     [
+      activeFolder,
       status,
       isLoading,
       isCommitting,
