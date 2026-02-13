@@ -13,6 +13,7 @@ import { SettingsPage } from "./components/settings";
 import { SpinnerIcon, ClaudeIcon } from "./components/icons";
 import { AiEditModal } from "./components/ai/AiEditModal";
 import { AiResponseToast } from "./components/ai/AiResponseToast";
+import { LetterExportModal } from "./components/export/LetterExportModal";
 import {
   check as checkForUpdate,
   type Update,
@@ -42,6 +43,7 @@ function AppContent() {
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiEditing, setAiEditing] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
+  const [letterModalOpen, setLetterModalOpen] = useState(false);
 
   const toggleSidebar = useCallback(() => {
     setSidebarVisible((prev) => !prev);
@@ -331,13 +333,14 @@ function AppContent() {
         )}
       </div>
 
-      {/* Shared backdrop for command palette and AI modal */}
-      {(paletteOpen || aiModalOpen) && (
+      {/* Shared backdrop for command palette, AI modal, and letter modal */}
+      {(paletteOpen || aiModalOpen || letterModalOpen) && (
         <div
           className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40 animate-fade-in"
           onClick={() => {
             if (paletteOpen) handleClosePalette();
             if (aiModalOpen) setAiModalOpen(false);
+            if (letterModalOpen) setLetterModalOpen(false);
           }}
         />
       )}
@@ -349,12 +352,18 @@ function AppContent() {
         onOpenAiModal={() => setAiModalOpen(true)}
         focusMode={focusMode}
         onToggleFocusMode={toggleFocusMode}
+        onOpenLetterModal={() => setLetterModalOpen(true)}
       />
       <AiEditModal
         open={aiModalOpen}
         onBack={handleBackToPalette}
         onExecute={handleAiEdit}
         isExecuting={aiEditing}
+      />
+      <LetterExportModal
+        open={letterModalOpen}
+        notePath={currentNote?.path ?? null}
+        onClose={() => setLetterModalOpen(false)}
       />
 
       {/* AI Editing Overlay */}

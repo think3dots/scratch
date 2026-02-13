@@ -14,6 +14,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tokio::fs;
 
+mod export;
 mod git;
 
 // Note metadata for list display
@@ -88,6 +89,8 @@ pub struct AppConfig {
     pub notes_folder: Option<String>, // legacy, migrated on startup
     #[serde(default)]
     pub notes_folders: Vec<String>, // ordered list of folder paths
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub letter_maker_path: Option<String>, // path to letter-maker tool directory
 }
 
 // Per-folder settings (stored in .scratch/settings.json within notes folder)
@@ -1984,6 +1987,186 @@ async fn ai_execute_claude(
 
     Ok(result)
 }
+
+// Export commands
+
+#[tauri::command]
+async fn export_check_pandoc() -> bool {
+    let path = get_expanded_path();
+    tauri::async_runtime::spawn_blocking(move || export::is_pandoc_available(&path))
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn export_pdf(app: AppHandle, note_path: String) -> Result<export::ExportResult, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let source = PathBuf::from(&note_path);
+    if !source.exists() {
+        return Ok(export::ExportResult {
+            success: false,
+            output_path: None,
+            error: Some("Note file not found".to_string()),
+        });
+    }
+
+    // Derive default filename from note filename
+    let default_name = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+        + ".pdf";
+
+    // Show save dialog
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| format!("Dialog task failed: {}", e))?;
+
+    let output = match result {
+        Some(p) => PathBuf::from(p.to_string()),
+        None => {
+            return Ok(export::ExportResult {
+                success: false,
+                output_path: None,
+                error: None, // User cancelled - not an error
+            })
+        }
+    };
+
+    let path = get_expanded_path();
+    let source_clone = source.clone();
+    let output_clone = output.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        export::export_pdf(&source_clone, &output_clone, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn export_list_templates(state: State<AppState>) -> Vec<export::LetterTemplate> {
+    let app_config = state.app_config.read().expect("app_config read lock");
+    match &app_config.letter_maker_path {
+        Some(p) => export::list_templates(&PathBuf::from(p)),
+        None => vec![],
+    }
+}
+
+#[tauri::command]
+async fn export_render_letter(
+    app: AppHandle,
+    note_path: String,
+    template_id: String,
+    state: State<'_, AppState>,
+) -> Result<export::ExportResult, String> {
+    use tauri_plugin_dialog::DialogExt;
+
+    let source = PathBuf::from(&note_path);
+    if !source.exists() {
+        return Ok(export::ExportResult {
+            success: false,
+            output_path: None,
+            error: Some("Note file not found".to_string()),
+        });
+    }
+
+    let letter_maker_path = {
+        let app_config = state.app_config.read().expect("app_config read lock");
+        app_config.letter_maker_path.clone()
+    };
+
+    let letter_maker_path = match letter_maker_path {
+        Some(p) => PathBuf::from(p),
+        None => {
+            return Ok(export::ExportResult {
+                success: false,
+                output_path: None,
+                error: Some("Letter Maker path not configured. Set it in Settings > General.".to_string()),
+            })
+        }
+    };
+
+    // Derive default filename
+    let default_name = source
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+        + ".pdf";
+
+    // Show save dialog
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("PDF", &["pdf"])
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|e| format!("Dialog task failed: {}", e))?;
+
+    let output = match result {
+        Some(p) => PathBuf::from(p.to_string()),
+        None => {
+            return Ok(export::ExportResult {
+                success: false,
+                output_path: None,
+                error: None,
+            })
+        }
+    };
+
+    let path = get_expanded_path();
+    tauri::async_runtime::spawn_blocking(move || {
+        export::render_letter(&source, &output, &template_id, &letter_maker_path, &path)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_letter_maker_path(state: State<AppState>) -> Option<String> {
+    state
+        .app_config
+        .read()
+        .expect("app_config read lock")
+        .letter_maker_path
+        .clone()
+}
+
+#[tauri::command]
+fn set_letter_maker_path(
+    app: AppHandle,
+    path: Option<String>,
+    state: State<AppState>,
+) -> Result<(), String> {
+    // Validate path if provided
+    if let Some(ref p) = path {
+        let dir = PathBuf::from(p);
+        if !dir.join("render-letter").exists() {
+            return Err("render-letter script not found in the selected directory".to_string());
+        }
+    }
+
+    {
+        let mut app_config = state.app_config.write().expect("app_config write lock");
+        app_config.letter_maker_path = path;
+    }
+
+    let app_config = state.app_config.read().expect("app_config read lock");
+    save_app_config(&app, &app_config).map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -2096,6 +2279,12 @@ pub fn run() {
             git_push_with_upstream,
             ai_check_claude_cli,
             ai_execute_claude,
+            export_check_pandoc,
+            export_pdf,
+            export_list_templates,
+            export_render_letter,
+            get_letter_maker_path,
+            set_letter_maker_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -72,7 +72,10 @@ import {
   SearchIcon,
   MarkdownIcon,
   MarkdownOffIcon,
+  FileDownIcon,
 } from "../icons";
+import * as exportService from "../../services/export";
+import type { LetterTemplate } from "../../services/export";
 
 function formatDateTime(timestamp: number): string {
   const date = new Date(timestamp * 1000);
@@ -1303,6 +1306,66 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
     [currentNote, saveNote],
   );
 
+  // Export handlers
+  const handleExportPdf = useCallback(async () => {
+    if (!currentNote) return;
+    try {
+      const result = await exportService.exportPdf(currentNote.path);
+      if (result.success && result.outputPath) {
+        toast.success("Exported as PDF", {
+          action: {
+            label: "Reveal in Finder",
+            onClick: () =>
+              invoke("reveal_in_file_manager", { path: result.outputPath }),
+          },
+        });
+      } else if (result.error) {
+        toast.error(result.error);
+      }
+    } catch (error) {
+      toast.error(
+        `Export failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+      );
+    }
+  }, [currentNote]);
+
+  const [letterTemplates, setLetterTemplates] = useState<LetterTemplate[]>([]);
+
+  // Load letter templates when copy menu opens
+  useEffect(() => {
+    if (copyMenuOpen) {
+      exportService.listTemplates().then(setLetterTemplates).catch(() => {});
+    }
+  }, [copyMenuOpen]);
+
+  const handleExportLetter = useCallback(
+    async (templateId: string) => {
+      if (!currentNote) return;
+      try {
+        const result = await exportService.renderLetter(
+          currentNote.path,
+          templateId,
+        );
+        if (result.success && result.outputPath) {
+          toast.success("Letter exported", {
+            action: {
+              label: "Reveal in Finder",
+              onClick: () =>
+                invoke("reveal_in_file_manager", { path: result.outputPath }),
+            },
+          });
+        } else if (result.error) {
+          toast.error(result.error);
+        }
+      } catch (error) {
+        toast.error(
+          `Export failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+        );
+      }
+    },
+    [currentNote],
+  );
+
   if (!currentNote) {
     return (
       <div className="flex-1 flex flex-col bg-bg">
@@ -1503,6 +1566,38 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
                     >
                       HTML
                     </DropdownMenu.Item>
+                    <DropdownMenu.Separator className="h-px my-1 bg-border" />
+                    <DropdownMenu.Item
+                      className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2"
+                      onSelect={handleExportPdf}
+                    >
+                      <FileDownIcon className="w-3.5 h-3.5 stroke-[1.5]" />
+                      Export as PDF
+                    </DropdownMenu.Item>
+                    {letterTemplates.length > 0 && (
+                      <DropdownMenu.Sub>
+                        <DropdownMenu.SubTrigger className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted flex items-center gap-2 data-[state=open]:bg-bg-muted">
+                          <FileDownIcon className="w-3.5 h-3.5 stroke-[1.5]" />
+                          Export as Letter
+                        </DropdownMenu.SubTrigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.SubContent
+                            className="min-w-35 bg-bg border border-border rounded-md shadow-lg py-1 z-50"
+                            sideOffset={4}
+                          >
+                            {letterTemplates.map((t) => (
+                              <DropdownMenu.Item
+                                key={t.id}
+                                className="px-3 py-1.5 text-sm text-text cursor-pointer outline-none hover:bg-bg-muted focus:bg-bg-muted"
+                                onSelect={() => handleExportLetter(t.id)}
+                              >
+                                {t.label}
+                              </DropdownMenu.Item>
+                            ))}
+                          </DropdownMenu.SubContent>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Sub>
+                    )}
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>

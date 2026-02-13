@@ -17,7 +17,9 @@ import {
   CloudPlusIcon,
   TrashIcon,
   PlusIcon,
+  FileDownIcon,
 } from "../icons";
+import * as exportService from "../../services/export";
 
 // Format remote URL for display
 function formatRemoteUrl(url: string | null): string {
@@ -63,11 +65,13 @@ export function GeneralSettingsSection() {
   const [appVersion, setAppVersion] = useState<string>("");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [folderToRemove, setFolderToRemove] = useState<string | null>(null);
+  const [letterMakerPath, setLetterMakerPathState] = useState<string | null>(null);
 
   useEffect(() => {
     getVersion()
       .then(setAppVersion)
       .catch(() => {});
+    exportService.getLetterMakerPath().then(setLetterMakerPathState).catch(() => {});
   }, []);
 
   const handleCheckForUpdates = async () => {
@@ -158,6 +162,33 @@ export function GeneralSettingsSection() {
     setShowRemoteInput(false);
     setRemoteUrl("");
     clearError();
+  };
+
+  const handleSetLetterMakerPath = async () => {
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: "Select Letter Maker Directory",
+      });
+      if (selected && typeof selected === "string") {
+        await exportService.setLetterMakerPath(selected);
+        setLetterMakerPathState(selected);
+        toast.success("Letter Maker path updated");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(msg);
+    }
+  };
+
+  const handleClearLetterMakerPath = async () => {
+    try {
+      await exportService.setLetterMakerPath(null);
+      setLetterMakerPathState(null);
+    } catch (err) {
+      toast.error("Failed to clear Letter Maker path");
+    }
   };
 
   return (
@@ -504,6 +535,63 @@ export function GeneralSettingsSection() {
               )}
             </div>
           </>
+        )}
+      </section>
+
+      {/* Divider */}
+      <div className="border-t border-border border-dashed" />
+
+      {/* Letter Maker */}
+      <section>
+        <h2 className="text-xl font-medium mb-0.5">Letter Maker</h2>
+        <p className="text-sm text-text-muted mb-4">
+          Export notes as professional letters using the render-letter tool
+        </p>
+        {letterMakerPath ? (
+          <div className="flex items-center gap-2.5 p-2.5 rounded-[10px] border border-border">
+            <div className="p-2 rounded-md bg-bg-muted">
+              <FileDownIcon className="w-4.5 h-4.5 stroke-[1.5] text-text-muted" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="text-sm font-medium text-text truncate">
+                {letterMakerPath.split('/').pop()}
+              </div>
+              <div
+                className="text-xs text-text-muted truncate"
+                title={letterMakerPath}
+              >
+                {formatPath(letterMakerPath)}
+              </div>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <Button
+                onClick={handleSetLetterMakerPath}
+                variant="ghost"
+                size="sm"
+                className="text-xs"
+              >
+                Change
+              </Button>
+              <Button
+                onClick={handleClearLetterMakerPath}
+                variant="ghost"
+                size="sm"
+                className="text-xs text-text-muted hover:text-red-500"
+              >
+                <TrashIcon className="w-3.5 h-3.5 stroke-[1.5]" />
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <Button
+            onClick={handleSetLetterMakerPath}
+            variant="outline"
+            size="md"
+            className="gap-1.25"
+          >
+            <FileDownIcon className="w-4 h-4 stroke-[1.5]" />
+            Set Letter Maker Path
+          </Button>
         )}
       </section>
 

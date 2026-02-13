@@ -39,7 +39,9 @@ import {
   ZenIcon,
   MarkdownIcon,
   MaximizeIcon,
+  FileDownIcon,
 } from "../icons";
+import * as exportService from "../../services/export";
 import { mod, shift } from "../../lib/platform";
 
 interface Command {
@@ -57,6 +59,7 @@ interface CommandPaletteProps {
   onOpenAiModal?: () => void;
   focusMode?: boolean;
   onToggleFocusMode?: () => void;
+  onOpenLetterModal?: () => void;
 }
 
 export function CommandPalette({
@@ -66,6 +69,7 @@ export function CommandPalette({
   onOpenAiModal,
   focusMode,
   onToggleFocusMode,
+  onOpenLetterModal,
 }: CommandPaletteProps) {
   const { allNotes, currentNote, folders } = useNotesData();
   const {
@@ -208,6 +212,43 @@ export function CommandPalette({
             }
           },
         },
+        {
+          id: "export-pdf",
+          label: "Export as PDF",
+          icon: <FileDownIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
+          action: async () => {
+            onClose();
+            try {
+              const result = await exportService.exportPdf(currentNote.path);
+              if (result.success && result.outputPath) {
+                toast.success("Exported as PDF", {
+                  action: {
+                    label: "Reveal in Finder",
+                    onClick: () =>
+                      invoke("reveal_in_file_manager", {
+                        path: result.outputPath,
+                      }),
+                  },
+                });
+              } else if (result.error) {
+                toast.error(result.error);
+              }
+            } catch (error) {
+              toast.error(
+                `Export failed: ${error instanceof Error ? error.message : "Unknown error"}`,
+              );
+            }
+          },
+        },
+        {
+          id: "export-letter",
+          label: "Export as Letter...",
+          icon: <FileDownIcon className="w-4.5 h-4.5 stroke-[1.5]" />,
+          action: () => {
+            onOpenLetterModal?.();
+            onClose();
+          },
+        },
       );
     }
 
@@ -329,6 +370,7 @@ export function CommandPalette({
     onOpenSettings,
     onOpenAiModal,
     onToggleFocusMode,
+    onOpenLetterModal,
     setTheme,
     theme,
     gitAvailable,
