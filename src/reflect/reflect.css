@@ -1,0 +1,49 @@
+/* Entity highlighting */
+.reflect-entity-person {
+  background-color: rgba(59, 130, 246, 0.12);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.reflect-entity-place {
+  background-color: rgba(16, 185, 129, 0.12);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.reflect-entity-org {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+.reflect-entity-concept {
+  background-color: rgba(139, 92, 246, 0.12);
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+/* Smart brackets */
+.reflect-smart-completion {
+  background-color: rgba(59, 130, 246, 0.08);
+  border: 1px dashed rgba(59, 130, 246, 0.3);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.reflect-smart-question {
+  background-color: rgba(245, 158, 11, 0.08);
+  border: 1px dashed rgba(245, 158, 11, 0.3);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+/* Auto-confirm countdown animation */
+@keyframes reflect-countdown {
+  from {
+    width: 100%;
+  }
+  to {
+    width: 0%;
+  }
+}

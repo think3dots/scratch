@@ -4,6 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { NotesProvider, useNotesData, useNotesActions } from "./context/NotesContext";
 import { ThemeProvider } from "./context/ThemeContext";
 import { GitProvider } from "./context/GitContext";
+import { ReflectProvider } from "./reflect/context/ReflectContext";
 import { TooltipProvider, Toaster } from "./components/ui";
 import { Sidebar } from "./components/layout/Sidebar";
 import { Editor } from "./components/editor/Editor";
@@ -475,7 +476,9 @@ function App() {
       <TooltipProvider>
         <NotesProvider>
           <GitProvider>
-            <AppContent />
+            <ReflectProvider>
+              <AppContent />
+            </ReflectProvider>
           </GitProvider>
         </NotesProvider>
       </TooltipProvider>

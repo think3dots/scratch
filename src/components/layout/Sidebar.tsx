@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
 import { useNotesData, useNotesActions } from "../../context/NotesContext";
 import { FolderSection } from "../notes/FolderSection";
 import { FolderTreeView } from "../notes/FolderTreeView";
@@ -12,7 +12,31 @@ import {
   SearchOffIcon,
   ListTreeIcon,
   ListIcon2,
+  BrainIcon,
 } from "../icons";
+import { useReflectData, useReflectActions } from "../../reflect/context/ReflectContext";
+import { ReflectPanel } from "../../reflect/components/ReflectPanel";
+import type { Entity, Relationship } from "../../reflect/types";
+
+const KnowledgeGraph = lazy(() =>
+  import("../../reflect/components/KnowledgeGraph").then((m) => ({ default: m.KnowledgeGraph })),
+);
+
+function KnowledgeGraphModal({
+  entities,
+  relationships,
+  onClose,
+}: {
+  entities: Entity[];
+  relationships: Relationship[];
+  onClose: () => void;
+}) {
+  return (
+    <Suspense fallback={<div className="fixed inset-0 z-50 bg-bg flex items-center justify-center text-text-muted text-sm">Loading graph...</div>}>
+      <KnowledgeGraph entities={entities} relationships={relationships} onClose={onClose} />
+    </Suspense>
+  );
+}
 import { mod, shift, isMac } from "../../lib/platform";
 
 type ViewMode = "flat" | "tree";
@@ -42,8 +66,14 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     return new Set();
   });
   const [viewMode, setViewMode] = useState<ViewMode>(getStoredViewMode);
+  const [showReflectPanel, setShowReflectPanel] = useState(() => {
+    try { return localStorage.getItem("sidebar_reflect_panel") === "true"; } catch { return false; }
+  });
   const debounceRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const reflectData = useReflectData();
+  const reflectActions = useReflectActions();
 
   const totalNotes = allNotes.length;
   const isSearching = searchQuery.trim().length > 0;
@@ -130,6 +160,16 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
     });
   }, []);
 
+  const [showGraph, setShowGraph] = useState(false);
+
+  const toggleReflectPanel = useCallback(() => {
+    setShowReflectPanel((prev) => {
+      const next = !prev;
+      try { localStorage.setItem("sidebar_reflect_panel", String(next)); } catch {}
+      return next;
+    });
+  }, []);
+
   const toggleFolderCollapse = useCallback((folder: string) => {
     setCollapsedFolders((prev) => {
       const next = new Set(prev);
@@ -189,6 +229,14 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
               <ListIcon2 className="w-4.25 h-4.25 stroke-[1.5]" />
             )}
           </IconButton>
+          {reflectData.enabled && (
+            <IconButton
+              onClick={toggleReflectPanel}
+              title={showReflectPanel ? "Show Notes" : "Show Reflect"}
+            >
+              <BrainIcon className={`w-4.25 h-4.25 stroke-[1.5] ${showReflectPanel ? "text-accent" : ""}`} />
+            </IconButton>
+          )}
           <IconButton
             variant="ghost"
             onClick={() => createNote()}
@@ -200,6 +248,18 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
       </div>
       {/* Scrollable area with search and notes */}
       <div className="flex-1 overflow-y-auto">
+        {/* Reflect Panel */}
+        {reflectData.enabled && showReflectPanel ? (
+          <ReflectPanel
+            reflections={reflectData.reflections}
+            entities={reflectData.entities}
+            generating={reflectData.generating}
+            onDismiss={reflectActions.dismissReflection}
+            onFeedback={reflectActions.feedbackReflection}
+            onOpenGraph={() => setShowGraph(true)}
+          />
+        ) : (
+        <>
         {/* Search - sticky at top */}
         {searchOpen && (
           <div className="sticky top-0 z-10 px-2 pt-2 bg-bg-secondary">
@@ -266,7 +326,18 @@ export function Sidebar({ onOpenSettings }: SidebarProps) {
             );
           })
         )}
+        </>
+        )}
       </div>
+
+      {/* Knowledge Graph (lazy-loaded) */}
+      {showGraph && (
+        <KnowledgeGraphModal
+          entities={reflectData.entities}
+          relationships={reflectData.relationships}
+          onClose={() => setShowGraph(false)}
+        />
+      )}
 
       {/* Footer with git status, commit, and settings */}
       <Footer onOpenSettings={onOpenSettings} />

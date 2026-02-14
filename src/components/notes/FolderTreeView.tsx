@@ -148,15 +148,15 @@ const TreeNodeRow = memo(function TreeNodeRow({
       onContextMenu={handleContextMenu}
       className={`w-full flex items-center gap-1.5 py-1 pr-2 text-xs rounded-md transition-colors ${
         isSelected
-          ? "bg-accent text-white"
+          ? "bg-accent text-text-inverse"
           : "text-text hover:bg-bg-hover"
       }`}
       style={{ paddingLeft: paddingLeft + 16 }}
     >
-      <NoteIcon className={`w-3.5 h-3.5 stroke-[1.5] shrink-0 ${isSelected ? "text-white/70" : "text-text-muted"}`} />
+      <NoteIcon className={`w-3.5 h-3.5 stroke-[1.5] shrink-0 ${isSelected ? "text-text-inverse/70" : "text-text-muted"}`} />
       <span className="truncate">{cleanTitle(node.note?.title)}</span>
       {isPinned && (
-        <PinIcon className={`w-3 h-3 shrink-0 ml-auto ${isSelected ? "text-white/70" : "text-text-muted/50"}`} />
+        <PinIcon className={`w-3 h-3 shrink-0 ml-auto ${isSelected ? "text-text-inverse/70" : "text-text-muted/50"}`} />
       )}
     </button>
   );

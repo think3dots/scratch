@@ -40,6 +40,7 @@ export interface Settings {
   theme: ThemeSettings;
   editorFont?: EditorFontSettings;
   gitEnabled?: boolean;
+  reflectEnabled?: boolean;
   pinnedNoteIds?: string[];
   textDirection?: TextDirection;
   editorWidth?: EditorWidth;

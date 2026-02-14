@@ -1,16 +1,19 @@
 import { useState, useEffect } from "react";
-import { ArrowLeftIcon, FolderIcon, SwatchIcon, KeyboardIcon } from "../icons";
+import { ArrowLeftIcon, FolderIcon, SwatchIcon, KeyboardIcon, BrainIcon } from "../icons";
 import { Button, IconButton } from "../ui";
 import { GeneralSettingsSection } from "./GeneralSettingsSection";
 import { AppearanceSettingsSection } from "./EditorSettingsSection";
 import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
+import { ReflectSettingsSection } from "../../reflect/components/settings/ReflectSettingsSection";
+import { useReflectData, useReflectActions } from "../../reflect/context/ReflectContext";
+import { useNotesData } from "../../context/NotesContext";
 import { mod, isMac } from "../../lib/platform";
 
 interface SettingsPageProps {
   onBack: () => void;
 }
 
-type SettingsTab = "general" | "editor" | "shortcuts";
+type SettingsTab = "general" | "editor" | "shortcuts" | "reflect";
 
 const tabs: {
   id: SettingsTab;
@@ -21,7 +24,23 @@ const tabs: {
   { id: "general", label: "General", icon: FolderIcon, shortcut: "1" },
   { id: "editor", label: "Appearance", icon: SwatchIcon, shortcut: "2" },
   { id: "shortcuts", label: "Shortcuts", icon: KeyboardIcon, shortcut: "3" },
+  { id: "reflect", label: "Reflect", icon: BrainIcon, shortcut: "4" },
 ];
+
+function ReflectSettings() {
+  const { currentNote } = useNotesData();
+  const { enabled } = useReflectData();
+  const { setEnabled } = useReflectActions();
+  const folder = currentNote?.folder ?? "";
+
+  return (
+    <ReflectSettingsSection
+      folder={folder}
+      reflectEnabled={enabled}
+      onToggleReflect={setEnabled}
+    />
+  );
+}
 
 export function SettingsPage({ onBack }: SettingsPageProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>("general");
@@ -39,6 +58,9 @@ export function SettingsPage({ onBack }: SettingsPageProps) {
         } else if (e.key === "3") {
           e.preventDefault();
           setActiveTab("shortcuts");
+        } else if (e.key === "4") {
+          e.preventDefault();
+          setActiveTab("reflect");
         }
       }
     };
@@ -102,6 +124,7 @@ export function SettingsPage({ onBack }: SettingsPageProps) {
             {activeTab === "general" && <GeneralSettingsSection />}
             {activeTab === "editor" && <AppearanceSettingsSection />}
             {activeTab === "shortcuts" && <ShortcutsSettingsSection />}
+            {activeTab === "reflect" && <ReflectSettings />}
           </div>
         </div>
       </div>

@@ -101,6 +101,8 @@ pub struct Settings {
     pub editor_font: Option<EditorFontSettings>,
     #[serde(rename = "gitEnabled")]
     pub git_enabled: Option<bool>,
+    #[serde(rename = "reflectEnabled")]
+    pub reflect_enabled: Option<bool>,
     #[serde(rename = "pinnedNoteIds")]
     pub pinned_note_ids: Option<Vec<String>>,
     #[serde(rename = "textDirection")]
@@ -1581,6 +1583,45 @@ fn rebuild_search_index(app: AppHandle, state: State<AppState>) -> Result<(), St
     Ok(())
 }
 
+// Reflect data commands - read/write JSON files in .reflect/ directory
+
+#[tauri::command]
+async fn read_reflect_file(folder: String, filename: String) -> Result<String, String> {
+    let reflect_dir = PathBuf::from(&folder).join(".reflect");
+    let file_path = reflect_dir.join(&filename);
+
+    // Validate filename (no path traversal)
+    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        return Err("Invalid filename".to_string());
+    }
+
+    if !file_path.exists() {
+        return Ok(String::new());
+    }
+
+    fs::read_to_string(&file_path)
+        .await
+        .map_err(|e| format!("Failed to read reflect file: {}", e))
+}
+
+#[tauri::command]
+async fn write_reflect_file(folder: String, filename: String, content: String) -> Result<(), String> {
+    // Validate filename (no path traversal)
+    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        return Err("Invalid filename".to_string());
+    }
+
+    let reflect_dir = PathBuf::from(&folder).join(".reflect");
+    fs::create_dir_all(&reflect_dir)
+        .await
+        .map_err(|e| format!("Failed to create .reflect directory: {}", e))?;
+
+    let file_path = reflect_dir.join(&filename);
+    fs::write(&file_path, &content)
+        .await
+        .map_err(|e| format!("Failed to write reflect file: {}", e))
+}
+
 // UI helper commands - wrap Tauri plugins for consistent invoke-based API
 
 #[tauri::command]
@@ -2279,6 +2320,8 @@ pub fn run() {
             git_push_with_upstream,
             ai_check_claude_cli,
             ai_execute_claude,
+            read_reflect_file,
+            write_reflect_file,
             export_check_pandoc,
             export_pdf,
             export_list_templates,

@@ -76,6 +76,10 @@ import {
 } from "../icons";
 import * as exportService from "../../services/export";
 import type { LetterTemplate } from "../../services/export";
+import { useReflectData, useReflectActions } from "../../reflect/context/ReflectContext";
+import { useReflectExtensions } from "../../reflect/hooks/useReflectExtensions";
+import { EntitySuggestion } from "../../reflect/components/EntitySuggestion";
+import "../../reflect/reflect.css";
 
 function formatDateTime(timestamp: number): string {
   const date = new Date(timestamp * 1000);
@@ -386,6 +390,11 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
   // Track if we need to save (use ref to avoid computing markdown on every keystroke)
   const needsSaveRef = useRef(false);
 
+  // Reflect integration
+  const reflectData = useReflectData();
+  const reflectActions = useReflectActions();
+  const reflectExtensions = useReflectExtensions(reflectData.enabled, reflectData.config.features);
+
   // Keep ref in sync with current note ID
   currentNoteIdRef.current = currentNote?.id ?? null;
 
@@ -620,6 +629,7 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
         currentIndex: 0,
       }),
       SlashCommand,
+      ...reflectExtensions,
     ],
     editorProps: {
       attributes: {
@@ -722,6 +732,7 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
     },
     onCreate: ({ editor: editorInstance }) => {
       editorRef.current = editorInstance;
+      reflectActions.setEditor(editorInstance);
     },
     onUpdate: () => {
       if (isLoadingRef.current) return;
@@ -1837,6 +1848,14 @@ export function Editor({ onToggleSidebar, sidebarVisible, focusMode }: EditorPro
               }}
             >
               <EditorContent editor={editor} className="h-full text-text" />
+              {reflectData.enabled && reflectData.config.features.entityDetection && (
+                <EntitySuggestion
+                  detectedEntities={reflectData.detectedEntities}
+                  knownEntities={reflectData.entities}
+                  onConfirm={reflectActions.confirmEntity}
+                  onDismiss={reflectActions.dismissEntity}
+                />
+              )}
             </div>
           </>
         )}
