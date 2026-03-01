@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef } from "react";
-import type { LLMProvider, ChatMessage, LLMConfig, LLMError as LLMErrorType } from "../types";
-import { createLLMProvider, LLMError } from "../services/llm";
+import type { ChatMessage, LLMConfig, LLMError as LLMErrorType } from "../types";
+import { llmChat, llmIsAvailable, LLMError } from "../services/llm";
 
 interface UseLLMResult {
   chat: (messages: ChatMessage[]) => Promise<string | null>;
@@ -12,23 +12,15 @@ interface UseLLMResult {
 export function useLLM(config: LLMConfig | null): UseLLMResult {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<LLMErrorType | null>(null);
-  const providerRef = useRef<LLMProvider | null>(null);
   const configRef = useRef<LLMConfig | null>(null);
 
-  // Recreate provider only when config changes
   if (config && config !== configRef.current) {
-    try {
-      providerRef.current = createLLMProvider(config);
-      configRef.current = config;
-    } catch (e) {
-      providerRef.current = null;
-      configRef.current = null;
-    }
+    configRef.current = config;
   }
 
   const chat = useCallback(
     async (messages: ChatMessage[]): Promise<string | null> => {
-      if (!providerRef.current) {
+      if (!configRef.current) {
         setError({ type: "unavailable", message: "LLM not configured" });
         return null;
       }
@@ -37,8 +29,7 @@ export function useLLM(config: LLMConfig | null): UseLLMResult {
       setError(null);
 
       try {
-        const result = await providerRef.current.chat(messages);
-        return result;
+        return await llmChat(configRef.current, messages);
       } catch (e) {
         const llmError: LLMErrorType =
           e instanceof LLMError
@@ -54,12 +45,8 @@ export function useLLM(config: LLMConfig | null): UseLLMResult {
   );
 
   const isAvailable = useCallback(async (): Promise<boolean> => {
-    if (!providerRef.current) return false;
-    try {
-      return await providerRef.current.isAvailable();
-    } catch {
-      return false;
-    }
+    if (!configRef.current) return false;
+    return llmIsAvailable(configRef.current);
   }, []);
 
   return { chat, isAvailable, loading, error };

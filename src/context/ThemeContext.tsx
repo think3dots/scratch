@@ -277,8 +277,10 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
     setTextDirectionState("ltr");
     setEditorWidthState("normal");
     try {
-      const settings = await getSettings();
-      await updateSettings({
+      const folders = await getNotesFolders();
+      if (folders.length === 0) return;
+      const settings = await getSettings(folders[0]);
+      await updateSettings(folders[0], {
         ...settings,
         editorFont: defaultEditorFontSettings,
         textDirection: "ltr",
@@ -293,8 +295,10 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   const setTextDirection = useCallback(async (dir: TextDirection) => {
     setTextDirectionState(dir);
     try {
-      const settings = await getSettings();
-      await updateSettings({ ...settings, textDirection: dir });
+      const folders = await getNotesFolders();
+      if (folders.length === 0) return;
+      const settings = await getSettings(folders[0]);
+      await updateSettings(folders[0], { ...settings, textDirection: dir });
     } catch (error) {
       console.error("Failed to save text direction:", error);
     }
@@ -304,8 +308,10 @@ export function ThemeProvider({ children }: ThemeProviderProps) {
   const setEditorWidth = useCallback(async (width: EditorWidth) => {
     setEditorWidthState(width);
     try {
-      const settings = await getSettings();
-      await updateSettings({ ...settings, editorWidth: width });
+      const folders = await getNotesFolders();
+      if (folders.length === 0) return;
+      const settings = await getSettings(folders[0]);
+      await updateSettings(folders[0], { ...settings, editorWidth: width });
     } catch (error) {
       console.error("Failed to save editor width:", error);
     }

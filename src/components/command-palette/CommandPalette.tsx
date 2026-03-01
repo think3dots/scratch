@@ -38,7 +38,6 @@ import {
   ClaudeIcon,
   ZenIcon,
   MarkdownIcon,
-  MaximizeIcon,
   FileDownIcon,
 } from "../icons";
 import * as exportService from "../../services/export";

@@ -2029,6 +2029,141 @@ async fn ai_execute_claude(
     Ok(result)
 }
 
+// LLM proxy commands — route HTTP calls through Rust to avoid Tauri v2 webview restrictions
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,   // "system" | "user" | "assistant"
+    pub content: String,
+}
+
+#[tauri::command]
+async fn llm_chat(
+    provider: String,
+    model: String,
+    endpoint: Option<String>,
+    api_key: Option<String>,
+    messages: Vec<ChatMessage>,
+) -> Result<String, String> {
+    let client = reqwest::Client::new();
+    let timeout = std::time::Duration::from_secs(60);
+
+    match provider.as_str() {
+        "ollama" => {
+            let base = endpoint.unwrap_or_else(|| "http://localhost:11434".to_string());
+            let url = format!("{}/api/chat", base.trim_end_matches('/'));
+
+            let body = serde_json::json!({
+                "model": model,
+                "messages": messages,
+                "stream": false,
+            });
+
+            let resp = tokio::time::timeout(timeout, client.post(&url).json(&body).send())
+                .await
+                .map_err(|_| "Ollama request timed out".to_string())?
+                .map_err(|e| format!("Ollama is not running: {}", e))?;
+
+            if !resp.status().is_success() {
+                return Err(format!("Ollama returned status {}", resp.status()));
+            }
+
+            let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            data["message"]["content"]
+                .as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| "Unexpected Ollama response format".to_string())
+        }
+        "openrouter" => {
+            let key = api_key.ok_or("API key is required for OpenRouter")?;
+            let url = "https://openrouter.ai/api/v1/chat/completions";
+
+            let body = serde_json::json!({
+                "model": model,
+                "messages": messages,
+                "stream": false,
+            });
+
+            let resp = tokio::time::timeout(
+                timeout,
+                client
+                    .post(url)
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", format!("Bearer {}", key))
+                    .header("HTTP-Referer", "https://scratch.app")
+                    .json(&body)
+                    .send(),
+            )
+            .await
+            .map_err(|_| "OpenRouter request timed out".to_string())?
+            .map_err(|e| format!("Failed to connect to OpenRouter: {}", e))?;
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err("auth:Invalid API key".to_string());
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                return Err("rate_limit:Rate limit exceeded".to_string());
+            }
+            if !status.is_success() {
+                return Err(format!("OpenRouter returned status {}", status));
+            }
+
+            let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+            data["choices"][0]["message"]["content"]
+                .as_str()
+                .map(|s| s.to_string())
+                .ok_or_else(|| "Unexpected OpenRouter response format".to_string())
+        }
+        _ => Err(format!("Unknown LLM provider: {}", provider)),
+    }
+}
+
+#[tauri::command]
+async fn llm_is_available(
+    provider: String,
+    endpoint: Option<String>,
+    api_key: Option<String>,
+) -> Result<bool, String> {
+    let client = reqwest::Client::new();
+    let timeout = std::time::Duration::from_secs(10);
+
+    match provider.as_str() {
+        "ollama" => {
+            let base = endpoint.unwrap_or_else(|| "http://localhost:11434".to_string());
+            let url = format!("{}/api/tags", base.trim_end_matches('/'));
+
+            let result = tokio::time::timeout(timeout, client.get(&url).send()).await;
+            match result {
+                Ok(Ok(resp)) => Ok(resp.status().is_success()),
+                _ => Ok(false),
+            }
+        }
+        "openrouter" => {
+            let key = match api_key {
+                Some(k) if !k.is_empty() => k,
+                _ => return Ok(false),
+            };
+            let url = "https://openrouter.ai/api/v1/models";
+
+            let result = tokio::time::timeout(
+                timeout,
+                client
+                    .get(url)
+                    .header("Authorization", format!("Bearer {}", key))
+                    .send(),
+            )
+            .await;
+
+            match result {
+                Ok(Ok(resp)) => Ok(resp.status().is_success()),
+                _ => Ok(false),
+            }
+        }
+        _ => Err(format!("Unknown LLM provider: {}", provider)),
+    }
+}
+
 // Export commands
 
 #[tauri::command]
@@ -2322,6 +2457,8 @@ pub fn run() {
             ai_execute_claude,
             read_reflect_file,
             write_reflect_file,
+            llm_chat,
+            llm_is_available,
             export_check_pandoc,
             export_pdf,
             export_list_templates,

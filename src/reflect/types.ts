@@ -69,12 +69,6 @@ export interface ChatMessage {
   content: string;
 }
 
-// LLM provider interface
-export interface LLMProvider {
-  chat(messages: ChatMessage[]): Promise<string>;
-  isAvailable(): Promise<boolean>;
-}
-
 // LLM error types
 export interface LLMError {
   type: "network" | "auth" | "rate_limit" | "unavailable" | "unknown";

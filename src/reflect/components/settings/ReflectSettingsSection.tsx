@@ -1,41 +1,24 @@
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback } from "react";
 import type { ReflectConfig, LLMProviderType } from "../../types";
-import { DEFAULT_REFLECT_CONFIG } from "../../types";
-import { readReflectData, writeReflectData } from "../../services/storage";
-import { createLLMProvider } from "../../services/llm";
+import { llmIsAvailable } from "../../services/llm";
 import { Button } from "../../../components/ui";
 
 interface ReflectSettingsSectionProps {
-  folder: string;
   reflectEnabled: boolean;
   onToggleReflect: (enabled: boolean) => void;
+  config: ReflectConfig;
+  onConfigChange: (config: ReflectConfig) => void;
 }
 
 export function ReflectSettingsSection({
-  folder,
   reflectEnabled,
   onToggleReflect,
+  config,
+  onConfigChange: saveConfig,
 }: ReflectSettingsSectionProps) {
-  const [config, setConfig] = useState<ReflectConfig>(DEFAULT_REFLECT_CONFIG);
   const [showApiKey, setShowApiKey] = useState(false);
   const [testStatus, setTestStatus] = useState<"idle" | "testing" | "success" | "error">("idle");
   const [testMessage, setTestMessage] = useState("");
-
-  // Load config
-  useEffect(() => {
-    if (!folder) return;
-    readReflectData<ReflectConfig>(folder, "config.json", DEFAULT_REFLECT_CONFIG).then(
-      setConfig,
-    );
-  }, [folder]);
-
-  const saveConfig = useCallback(
-    async (newConfig: ReflectConfig) => {
-      setConfig(newConfig);
-      await writeReflectData(folder, "config.json", newConfig);
-    },
-    [folder],
-  );
 
   const handleProviderChange = useCallback(
     (provider: LLMProviderType) => {
@@ -55,8 +38,7 @@ export function ReflectSettingsSection({
   const testConnection = useCallback(async () => {
     setTestStatus("testing");
     try {
-      const provider = createLLMProvider(config.llm);
-      const available = await provider.isAvailable();
+      const available = await llmIsAvailable(config.llm);
       if (available) {
         setTestStatus("success");
         setTestMessage("Connection successful");

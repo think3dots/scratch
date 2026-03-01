@@ -1,4 +1,4 @@
-import type { Reflection, LLMProvider, Entity } from "../types";
+import type { Reflection, ChatMessage, Entity } from "../types";
 import { readReflectData, writeReflectData } from "./storage";
 
 const FILENAME = "reflections.json";
@@ -49,7 +49,7 @@ interface RawReflection {
 }
 
 export async function generateReflections(
-  llm: LLMProvider,
+  chat: (messages: ChatMessage[]) => Promise<string>,
   noteContent: string,
   noteId: string,
   entities: Entity[],
@@ -62,7 +62,7 @@ export async function generateReflections(
 
   let response: string;
   try {
-    response = await llm.chat([{ role: "user", content: prompt }]);
+    response = await chat([{ role: "user", content: prompt }]);
   } catch {
     return [];
   }

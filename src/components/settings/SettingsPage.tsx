@@ -6,7 +6,6 @@ import { AppearanceSettingsSection } from "./EditorSettingsSection";
 import { ShortcutsSettingsSection } from "./ShortcutsSettingsSection";
 import { ReflectSettingsSection } from "../../reflect/components/settings/ReflectSettingsSection";
 import { useReflectData, useReflectActions } from "../../reflect/context/ReflectContext";
-import { useNotesData } from "../../context/NotesContext";
 import { mod, isMac } from "../../lib/platform";
 
 interface SettingsPageProps {
@@ -28,16 +27,15 @@ const tabs: {
 ];
 
 function ReflectSettings() {
-  const { currentNote } = useNotesData();
-  const { enabled } = useReflectData();
-  const { setEnabled } = useReflectActions();
-  const folder = currentNote?.folder ?? "";
+  const { enabled, config } = useReflectData();
+  const { setEnabled, setConfig } = useReflectActions();
 
   return (
     <ReflectSettingsSection
-      folder={folder}
       reflectEnabled={enabled}
       onToggleReflect={setEnabled}
+      config={config}
+      onConfigChange={setConfig}
     />
   );
 }

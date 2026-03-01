@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import type { Editor } from "@tiptap/react";
-import type { Reflection, Entity, LLMConfig } from "../types";
-import { createLLMProvider } from "../services/llm";
+import type { Reflection, Entity, LLMConfig, ChatMessage } from "../types";
+import { llmChat } from "../services/llm";
 import {
   generateReflections,
   loadReflections,
@@ -51,9 +51,9 @@ export function useReflections(
 
         setGenerating(true);
         try {
-          const llm = createLLMProvider(llmConfig);
+          const chat = (messages: ChatMessage[]) => llmChat(llmConfig, messages);
           const newReflections = await generateReflections(
-            llm,
+            chat,
             markdown,
             noteId,
             entities,
